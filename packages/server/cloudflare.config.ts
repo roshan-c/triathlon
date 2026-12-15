@@ -5,12 +5,15 @@ export default defineConfig(({ mode }) => {
   const isProd = mode === "production";
   const workerName = isProd ? "triathlon" : `triathlon-${mode}`;
 
+  const domains = isProd ? ["tri.gart.cloud"] : [];
+
   return {
     worker: {
       name: workerName,
       entrypoint,
       compatibilityDate: "2026-12-01",
       compatibilityFlags: ["nodejs_compat"],
+      domains,
       assets: {
         notFoundHandling: "single-page-application",
         runWorkerFirst: ["/api/*", "/webhooks/*", "/mcp"],
