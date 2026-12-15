@@ -1,70 +1,33 @@
 {
   "name": "triathlon",
-  "version": "2.0.0",
-  "description": "Local-first, Markdown-backed work tracker for solo developers and coding agents",
+  "version": "4.0.0",
+  "private": true,
   "type": "module",
-  "bin": {
-    "triathlon": "dist/cli/index.js",
-    "tri": "dist/cli/index.js"
-  },
-  "files": [
-    "dist",
-    "skills",
-    "README.md",
-    "LICENSE"
-  ],
-  "scripts": {
-    "build": "npm run build:server && npm run build:web",
-    "build:server": "tsc -p tsconfig.json && chmod +x dist/cli/index.js",
-    "build:web": "vite build",
-    "dev:web": "vite",
-    "dev:server": "tsx src/cli/index.ts serve --no-open",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest"
-  },
+  "packageManager": "pnpm@12.29.0",
   "engines": {
-    "node": ">=22"
+    "node": ">=26.0.0"
   },
-  "dependencies": {
-    "@hono/node-server": "^1.14.0",
-    "@modelcontextprotocol/sdk": "^1.12.0",
-    "@pierre/diffs": "^1.7.2",
-    "chokidar": "^4.0.3",
-    "commander": "^13.1.0",
-    "gray-matter": "^4.0.3",
-    "hono": "^4.7.0",
-    "js-yaml": "^4.1.0",
-    "zod": "^3.24.2"
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "lint": "oxlint --config oxlint.config.ts",
+    "lint:fix": "oxlint --config oxlint.config.ts --fix",
+    "fmt": "oxfmt --write .",
+    "fmt:check": "oxfmt --check .",
+    "check": "pnpm lint && pnpm fmt:check && pnpm typecheck && pnpm test",
+    "dev:server": "cf dev",
+    "dev:web": "pnpm --filter @triathlon/web dev",
+    "deploy": "pnpm --filter @triathlon/web build && cf deploy"
   },
   "devDependencies": {
-    "@dnd-kit/core": "^6.3.1",
-    "@dnd-kit/sortable": "^10.0.0",
-    "@dnd-kit/utilities": "^3.2.2",
-    "@tailwindcss/vite": "^4.1.0",
-    "@types/js-yaml": "^4.0.9",
-    "@types/node": "^22.15.0",
-    "@types/react": "^19.1.0",
-    "@types/react-dom": "^19.1.0",
-    "@vitejs/plugin-react": "^4.4.1",
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0",
-    "react-markdown": "^10.1.0",
-    "remark-gfm": "^4.0.1",
-    "tailwindcss": "^4.1.0",
-    "tsx": "^4.19.4",
-    "typescript": "^5.8.3",
-    "vite": "^6.3.5",
-    "vitest": "^3.1.4"
-  },
-  "keywords": [
-    "kanban",
-    "markdown",
-    "mcp",
-    "ai-agents",
-    "project-management",
-    "agile",
-    "metrics"
-  ],
-  "license": "MIT"
+    "@cloudflare/workers-types": "5.20261214.1",
+    "@oxlint/plugins": "1.98.0",
+    "@types/node": "^25.0.0",
+    "cf": "^1.1.0",
+    "oxfmt": "0.83.0",
+    "oxlint": "1.98.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
 }
