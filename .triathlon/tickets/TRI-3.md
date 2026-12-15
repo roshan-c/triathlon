@@ -1,7 +1,7 @@
 ---
 id: TRI-3
 title: Live PR diff, CI re-run, and rebase actions in Review Inbox
-status: in-review
+status: done
 priority: high
 estimate: 3
 labels:
@@ -16,9 +16,11 @@ files:
   - src/server/app.ts
   - src/web/components/ReviewInboxView.tsx
 review:
-  state: pending
+  state: approved
   requestedBy: agent:agy
   requestedAt: '2026-11-26T19:30:39.179Z'
+  decidedBy: Roshan
+  decidedAt: '2026-11-26T19:35:40.490Z'
   summary: >-
     Added live PR diff viewer powered by @pierre/diffs (Web Worker pool + Shiki + Shadow DOM + Unified/Split toggle +
     light/dark sync), plus one-tap Re-run failed CI and Ask agent to rebase on main actions in ReviewInboxView.
@@ -34,7 +36,7 @@ review:
       detail: 6 test files / 14 tests passed
 createdBy: Roshan
 createdAt: '2026-11-26T19:18:35.607Z'
-updatedAt: '2026-11-26T19:30:39.179Z'
+updatedAt: '2026-11-26T19:35:40.490Z'
 ---
 
 Make mobile and desktop PR review self-contained in the Review Inbox: render a collapsible PR diff (`gh pr diff`), plus one-tap **Re-run failed CI** (`gh run rerun --failed`) and **Ask agent to rebase on main** controls when a PR hits flaky checks or merge conflicts.
