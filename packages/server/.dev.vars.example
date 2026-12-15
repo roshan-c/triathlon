@@ -1,0 +1,25 @@
+# Copy this file to packages/server/.dev.vars (gitignored) for local cf dev.
+# Generate secrets with: openssl rand -hex 32
+
+# GitHub OAuth (from your GitHub App -> General)
+GITHUB_OAUTH_CLIENT_ID=Iv23liXXXXXXXXXXXXXX
+GITHUB_OAUTH_CLIENT_SECRET=your_github_app_client_secret
+
+# Solo-user lock (only this GitHub username can sign in)
+ALLOWED_GITHUB_LOGIN=roshan-c
+
+# Cookie signing secret (openssl rand -hex 32)
+SESSION_SECRET=replace_with_random_64_hex_chars
+
+# GitHub App (from your GitHub App -> General)
+GITHUB_APP_ID=123456
+GITHUB_WEBHOOK_SECRET=replace_with_webhook_secret_from_github_app
+
+# GitHub App private key (raw PKCS#1 from GitHub or PKCS#8 both work).
+# Format your downloaded .pem as a single quoted line with \n:
+#   awk 'NF {sub(/\r/, ""); printf "%s\\n",$0;}' ~/Downloads/your-app.pem
+GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA...\n-----END RSA PRIVATE KEY-----\n"
+
+# Optional: set to "true" to bypass GitHub OAuth during local dev even when
+# GITHUB_OAUTH_CLIENT_SECRET is set.
+# DEV_BYPASS_AUTH=true

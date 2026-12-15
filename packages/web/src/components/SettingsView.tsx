@@ -1,7 +1,23 @@
-import { Check, Copy, KeyRound, Plus, ShieldCheck, Trash2, X } from "lucide-react";
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import type { ApiTokenInfo, CreateTokenResponse, Project } from "@triathlon/protocol";
+import type {
+  ApiTokenInfo,
+  CreateTokenResponse,
+  GitHubAppInfoResponse,
+  GitHubInstalledRepo,
+  Project,
+} from "@triathlon/protocol";
 import * as api from "../lib/api";
 import { formatDateTime, formatRelativeTime, initials } from "../lib/format";
 import { createProject, deleteProject, signOut, updateProject, useAppState } from "../lib/store";
@@ -15,6 +31,9 @@ interface ProjectFormValues {
 
 interface ProjectFormProps {
   project?: Project;
+  installedRepos: readonly GitHubInstalledRepo[];
+  installUrl: string | null;
+  onRefreshRepos: () => void;
   onSubmit: (values: ProjectFormValues) => Promise<boolean>;
   onCancel?: () => void;
 }
@@ -27,7 +46,14 @@ function installationText(project: Project | undefined): string {
   return String(project.githubInstallationId);
 }
 
-function ProjectForm({ project, onSubmit, onCancel }: ProjectFormProps) {
+function ProjectForm({
+  project,
+  installedRepos,
+  installUrl,
+  onRefreshRepos,
+  onSubmit,
+  onCancel,
+}: ProjectFormProps) {
   const [keyValue, setKeyValue] = useState(project?.key ?? "");
   const [nameValue, setNameValue] = useState(project?.name ?? "");
   const [repoValue, setRepoValue] = useState(project?.githubRepo ?? "");
@@ -122,34 +148,113 @@ function ProjectForm({ project, onSubmit, onCancel }: ProjectFormProps) {
         </div>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2">
+      {installedRepos.length > 0 ? (
         <div>
-          <label className="field-label" htmlFor="project-repo">
-            GitHub repository
-          </label>
-          <input
-            id="project-repo"
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <label className="field-label mb-0" htmlFor="project-repo-select">
+              GitHub repository
+            </label>
+            <div className="flex items-center gap-2">
+              {installUrl !== null && (
+                <a
+                  href={installUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline"
+                >
+                  Add repos on GitHub
+                  <ExternalLink size={11} />
+                </a>
+              )}
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-fg"
+                onClick={onRefreshRepos}
+              >
+                <RefreshCw size={11} />
+                Refresh
+              </button>
+            </div>
+          </div>
+          <select
+            id="project-repo-select"
             value={repoValue}
-            onChange={(event) => setRepoValue(event.target.value)}
-            placeholder="owner/repo"
-            className="field font-mono"
-          />
-        </div>
+            onChange={(event) => {
+              const selectedFullName = event.target.value;
 
-        <div>
-          <label className="field-label" htmlFor="project-installation">
-            GitHub installation ID
-          </label>
-          <input
-            id="project-installation"
-            value={installValue}
-            onChange={(event) => setInstallValue(event.target.value)}
-            placeholder="12345678"
-            inputMode="numeric"
+              setRepoValue(selectedFullName);
+
+              const match = installedRepos.find((item) => item.fullName === selectedFullName);
+
+              setInstallValue(match !== undefined ? String(match.installationId) : "");
+            }}
             className="field font-mono"
-          />
+          >
+            <option value="">No GitHub repository</option>
+            {installedRepos.map((item) => (
+              <option key={item.fullName} value={item.fullName}>
+                {item.fullName} {item.isPrivate ? "(private)" : "(public)"}
+              </option>
+            ))}
+          </select>
         </div>
-      </div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {installUrl !== null && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-panel px-3 py-2 text-[11.5px] text-muted">
+              <span>Install your GitHub App on a repo to pick it here automatically.</span>
+              <div className="flex items-center gap-2">
+                <a
+                  href={installUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-secondary h-7 px-2.5 text-[11px]"
+                >
+                  Install on GitHub
+                  <ExternalLink size={11} />
+                </a>
+                <button
+                  type="button"
+                  className="btn btn-ghost h-7 px-2 text-[11px]"
+                  onClick={onRefreshRepos}
+                >
+                  <RefreshCw size={11} />
+                  Refresh
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="field-label" htmlFor="project-repo">
+                GitHub repository
+              </label>
+              <input
+                id="project-repo"
+                value={repoValue}
+                onChange={(event) => setRepoValue(event.target.value)}
+                placeholder="owner/repo"
+                className="field font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="field-label" htmlFor="project-installation">
+                GitHub installation ID
+              </label>
+              <input
+                id="project-installation"
+                value={installValue}
+                onChange={(event) => setInstallValue(event.target.value)}
+                placeholder="12345678"
+                inputMode="numeric"
+                className="field font-mono"
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {error !== null && (
         <div className="rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-[11px] text-danger">
@@ -367,6 +472,40 @@ export function SettingsView() {
   const state = useAppState();
   const [creatingProject, setCreatingProject] = useState(false);
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
+  const [githubApp, setGithubApp] = useState<GitHubAppInfoResponse | null>(null);
+  const [syncingProjectId, setSyncingProjectId] = useState<string | null>(null);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+
+  const loadGitHubApp = useCallback(async () => {
+    try {
+      const info = await api.getGitHubAppInfo();
+
+      setGithubApp(info);
+    } catch {
+      setGithubApp(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGitHubApp();
+  }, [loadGitHubApp]);
+
+  async function handleSyncProject(project: Project) {
+    setSyncingProjectId(project.id);
+    setSyncMessage(null);
+
+    try {
+      const result = await api.syncProjectGitHub(project.id);
+
+      setSyncMessage(
+        `Synced ${project.key}: ${result.syncedPrs} PR(s), ${result.syncedIssues} new issue(s).`,
+      );
+    } catch (failure) {
+      setSyncMessage(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setSyncingProjectId(null);
+    }
+  }
 
   async function handleCreateProject(values: ProjectFormValues): Promise<boolean> {
     const project = await createProject(values);
@@ -441,24 +580,45 @@ export function SettingsView() {
             <div>
               <h2 className="text-[13px] font-semibold text-fg">Projects</h2>
               <p className="text-[11.5px] text-muted">
-                Link each project to an <code className="font-mono">owner/repo</code> GitHub
-                repository and installation ID.
+                Connect each project to a GitHub repository installed on your GitHub App.
               </p>
             </div>
 
-            <button
-              type="button"
-              className="btn btn-primary h-8"
-              onClick={() => setCreatingProject((open) => !open)}
-            >
-              <Plus size={13} />
-              New Project
-            </button>
+            <div className="flex items-center gap-2">
+              {githubApp?.installUrl !== null && githubApp?.installUrl !== undefined && (
+                <a
+                  href={githubApp.installUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-secondary h-8"
+                >
+                  Install / Manage on GitHub
+                  <ExternalLink size={12} />
+                </a>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary h-8"
+                onClick={() => setCreatingProject((open) => !open)}
+              >
+                <Plus size={13} />
+                New Project
+              </button>
+            </div>
           </div>
+
+          {syncMessage !== null && (
+            <div className="mb-2 rounded-md border border-line bg-elevated px-3 py-2 text-[11.5px] text-fg">
+              {syncMessage}
+            </div>
+          )}
 
           <div className="flex flex-col gap-2">
             {creatingProject && (
               <ProjectForm
+                installedRepos={githubApp?.repos ?? []}
+                installUrl={githubApp?.installUrl ?? null}
+                onRefreshRepos={() => void loadGitHubApp()}
                 onSubmit={handleCreateProject}
                 onCancel={() => setCreatingProject(false)}
               />
@@ -475,6 +635,9 @@ export function SettingsView() {
                     <ProjectForm
                       key={project.id}
                       project={project}
+                      installedRepos={githubApp?.repos ?? []}
+                      installUrl={githubApp?.installUrl ?? null}
+                      onRefreshRepos={() => void loadGitHubApp()}
                       onSubmit={(values) => handleUpdateProject(project.id, values)}
                       onCancel={() => setEditingProjectId(null)}
                     />
@@ -497,12 +660,23 @@ export function SettingsView() {
                         <span className="font-mono">
                           {project.githubRepo ?? "No GitHub repo linked"}
                         </span>
-                        {project.githubInstallationId !== null && (
-                          <span>Installation {project.githubInstallationId}</span>
-                        )}
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5">
+                      {project.githubRepo !== null && project.githubInstallationId !== null && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary h-7 px-2 text-[11px]"
+                          disabled={syncingProjectId === project.id}
+                          onClick={() => void handleSyncProject(project)}
+                        >
+                          <RefreshCw
+                            size={11}
+                            className={syncingProjectId === project.id ? "animate-spin" : undefined}
+                          />
+                          {syncingProjectId === project.id ? "Syncing…" : "Sync now"}
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-secondary h-7 px-2 text-[11px]"

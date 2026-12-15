@@ -3,3 +3,10 @@ packages:
 
 allowBuilds:
   workerd: true
+
+minimumReleaseAgeExclude:
+  - "@cloudflare/workers-types"
+  - "oxfmt"
+  - "@oxfmt/*"
+  - "oxlint"
+  - "@oxlint/*"

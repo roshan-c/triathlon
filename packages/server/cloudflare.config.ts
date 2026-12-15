@@ -1,0 +1,37 @@
+import { bindings, defineConfig, exports } from "cf/config";
+import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+
+export default defineConfig(({ mode }) => {
+  const isProd = mode === "production";
+  const workerName = isProd ? "triathlon" : `triathlon-${mode}`;
+
+  return {
+    worker: {
+      name: workerName,
+      entrypoint,
+      compatibilityDate: "2026-12-01",
+      compatibilityFlags: ["nodejs_compat"],
+      exports: {
+        SyncHub: exports.durableObject({ storage: "sqlite" }),
+      },
+      env: {
+        DB: bindings.d1({
+          name: isProd ? "triathlon-db" : "triathlon-db-dev",
+          id: process.env.CLOUDFLARE_D1_DATABASE_ID ?? "11111111-1111-4111-8111-111111111111",
+        }),
+        SYNC_HUB: bindings.durableObject({
+          worker: workerName,
+          exportName: "SyncHub",
+        }),
+        ENVIRONMENT: bindings.text(mode),
+        GITHUB_OAUTH_CLIENT_ID: bindings.secret(),
+        GITHUB_OAUTH_CLIENT_SECRET: bindings.secret(),
+        ALLOWED_GITHUB_LOGIN: bindings.secret(),
+        SESSION_SECRET: bindings.secret(),
+        GITHUB_APP_ID: bindings.secret(),
+        GITHUB_APP_PRIVATE_KEY: bindings.secret(),
+        GITHUB_WEBHOOK_SECRET: bindings.secret(),
+      },
+    },
+  };
+});

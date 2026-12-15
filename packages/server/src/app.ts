@@ -278,7 +278,13 @@ export const createApp = () => {
 
     const state = randomHex(16);
     const requestUrl = new URL(c.req.url);
-    const redirectUri = `${requestUrl.origin}/api/auth/github/callback`;
+    const forwardedHost = c.req.header("x-forwarded-host");
+    const forwardedProto = c.req.header("x-forwarded-proto");
+    const origin =
+      forwardedHost !== undefined && forwardedHost.length > 0
+        ? `${forwardedProto ?? requestUrl.protocol.replace(":", "")}://${forwardedHost}`
+        : requestUrl.origin;
+    const redirectUri = `${origin}/api/auth/github/callback`;
 
     const params = new URLSearchParams({
       client_id: clientId,
@@ -754,6 +760,32 @@ export const createApp = () => {
     const rerunRunIds = await runEffect(github.rerunFailedChecks(project, pr));
 
     return c.json({ ok: true, rerunRunIds });
+  });
+
+  app.get("/api/github/app", async (c) => {
+    const github = gitHubAppForEnv(c.env);
+    const info = await runEffect(github.getAppInfo());
+
+    return c.json(info);
+  });
+
+  app.post("/api/projects/:id/github-sync", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const project = await runEffect(repo.getProject(c.req.param("id")));
+    const github = gitHubAppForEnv(c.env);
+    const result = await runEffect(github.syncProject(repo, project));
+    const syncState = await runEffect(repo.getSyncSince(0, project.id));
+
+    await publishDelta(c.env, {
+      type: "delta",
+      seq: syncState.seq,
+      projectId: project.id,
+      entityType: "project",
+      entityId: project.id,
+      action: "github_synced",
+    });
+
+    return c.json(result);
   });
 
   app.post("/webhooks/github", async (c) => {

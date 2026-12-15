@@ -242,3 +242,27 @@ export const AuthMeResponse = Schema.Struct({
 });
 
 export type AuthMeResponse = Schema.Schema.Type<typeof AuthMeResponse>;
+
+export const GitHubInstalledRepo = Schema.Struct({
+  fullName: Schema.String,
+  installationId: Schema.Number,
+  isPrivate: Schema.Boolean,
+});
+
+export type GitHubInstalledRepo = Schema.Schema.Type<typeof GitHubInstalledRepo>;
+
+export const GitHubAppInfoResponse = Schema.Struct({
+  configured: Schema.Boolean,
+  slug: Schema.NullOr(Schema.String),
+  installUrl: Schema.NullOr(Schema.String),
+  repos: Schema.Array(GitHubInstalledRepo),
+});
+
+export type GitHubAppInfoResponse = Schema.Schema.Type<typeof GitHubAppInfoResponse>;
+
+export const GitHubSyncBackfillResponse = Schema.Struct({
+  syncedPrs: Schema.Number,
+  syncedIssues: Schema.Number,
+});
+
+export type GitHubSyncBackfillResponse = Schema.Schema.Type<typeof GitHubSyncBackfillResponse>;

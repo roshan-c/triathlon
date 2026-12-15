@@ -7,6 +7,8 @@ import type {
   CreateTokenInput,
   CreateTokenResponse,
   Document,
+  GitHubAppInfoResponse,
+  GitHubSyncBackfillResponse,
   Issue,
   IssueComment,
   IssueDetailResponse,
@@ -233,6 +235,17 @@ export function deleteProject(projectId: string): Promise<void> {
     method: "DELETE",
     headers: headersFor(false),
   });
+}
+
+export function getGitHubAppInfo(): Promise<GitHubAppInfoResponse> {
+  return requestJson<GitHubAppInfoResponse>("/api/github/app", getInit());
+}
+
+export function syncProjectGitHub(projectId: string): Promise<GitHubSyncBackfillResponse> {
+  return requestJson<GitHubSyncBackfillResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/github-sync`,
+    jsonInit("POST", "{}"),
+  );
 }
 
 export async function listIssues(): Promise<Issue[]> {

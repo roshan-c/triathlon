@@ -16,9 +16,9 @@
     "fmt": "oxfmt --write .",
     "fmt:check": "oxfmt --check .",
     "check": "pnpm lint && pnpm fmt:check && pnpm typecheck && pnpm test",
-    "dev:server": "cf dev",
+    "dev:server": "pnpm --filter @triathlon/server dev",
     "dev:web": "pnpm --filter @triathlon/web dev",
-    "deploy": "pnpm --filter @triathlon/web build && cf deploy"
+    "deploy": "pnpm --filter @triathlon/web build && pnpm --filter @triathlon/server deploy"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261214.1",

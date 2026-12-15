@@ -4,6 +4,9 @@ import { GitHubApiError, ValidationError } from "@triathlon/protocol";
 
 import type {
   CiStatus,
+  GitHubAppInfoResponse,
+  GitHubInstalledRepo,
+  GitHubSyncBackfillResponse,
   Issue,
   IssueStatus,
   MergePrInput,
@@ -295,6 +298,66 @@ const GitHubWorkflowRunsSchema = Schema.Struct({
   ),
 });
 
+const GitHubAppMetadataSchema = Schema.Struct({
+  slug: Schema.String,
+});
+
+const GitHubInstallationsListSchema = Schema.Array(
+  Schema.Struct({
+    id: Schema.Number,
+  }),
+);
+
+const GitHubInstallationReposSchema = Schema.Struct({
+  repositories: Schema.Array(
+    Schema.Struct({
+      full_name: Schema.String,
+      private: Schema.Boolean,
+    }),
+  ),
+});
+
+const GitHubPullListSchema = Schema.Array(
+  Schema.Struct({
+    number: Schema.Number,
+    title: Schema.String,
+    body: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    state: Schema.String,
+    draft: Schema.optionalKey(Schema.Boolean),
+    head: Schema.Struct({
+      ref: Schema.String,
+      sha: Schema.String,
+    }),
+    base: Schema.Struct({
+      ref: Schema.String,
+    }),
+    user: Schema.optionalKey(
+      Schema.NullOr(
+        Schema.Struct({
+          login: Schema.String,
+        }),
+      ),
+    ),
+  }),
+);
+
+const GitHubIssueListSchema = Schema.Array(
+  Schema.Struct({
+    number: Schema.Number,
+    title: Schema.String,
+    body: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    state: Schema.String,
+    labels: Schema.optionalKey(
+      Schema.Array(
+        Schema.Struct({
+          name: Schema.String,
+        }),
+      ),
+    ),
+    pull_request: Schema.optionalKey(Schema.Struct({})),
+  }),
+);
+
 type GitHubResponseSchema =
   | typeof InstallationTokenSchema
   | typeof GitHubIssueResponseSchema
@@ -303,7 +366,12 @@ type GitHubResponseSchema =
   | typeof GitHubPrFilesSchema
   | typeof GitHubPrCommentsSchema
   | typeof GitHubCheckRunsSchema
-  | typeof GitHubWorkflowRunsSchema;
+  | typeof GitHubWorkflowRunsSchema
+  | typeof GitHubAppMetadataSchema
+  | typeof GitHubInstallationsListSchema
+  | typeof GitHubInstallationReposSchema
+  | typeof GitHubPullListSchema
+  | typeof GitHubIssueListSchema;
 
 export interface GitHubIssueCreateInput {
   readonly title: string;
@@ -347,6 +415,11 @@ export interface GitHubAppService {
   ): Effect.Effect<void, GitHubApiError>;
   updatePrBranch(project: Project, pr: PullRequest): Effect.Effect<void, GitHubApiError>;
   rerunFailedChecks(project: Project, pr: PullRequest): Effect.Effect<number[], GitHubApiError>;
+  getAppInfo(): Effect.Effect<GitHubAppInfoResponse, GitHubApiError>;
+  syncProject(
+    repo: TriRepoService,
+    project: Project,
+  ): Effect.Effect<GitHubSyncBackfillResponse, GitHubApiError | RepoError>;
 }
 
 export class GitHubApp extends Context.Service<GitHubApp, GitHubAppService>()("GitHubApp") {}
@@ -807,6 +880,120 @@ export const gitHubAppForEnv = (env: Env): GitHubAppService => {
       return rerunIds;
     });
 
+  const getAppInfo = (): Effect.Effect<GitHubAppInfoResponse, GitHubApiError> => {
+    if (env.GITHUB_APP_ID === undefined || env.GITHUB_APP_PRIVATE_KEY === undefined) {
+      return Effect.succeed({
+        configured: false,
+        slug: null,
+        installUrl: null,
+        repos: [],
+      });
+    }
+
+    return Effect.gen(function* () {
+      const jwt = yield* createAppJwt();
+      const appMeta = yield* githubJson(GitHubAppMetadataSchema, "/app", {
+        method: "GET",
+        token: jwt,
+      });
+
+      const installations = yield* githubJson(GitHubInstallationsListSchema, "/app/installations", {
+        method: "GET",
+        token: jwt,
+      });
+
+      const repos: GitHubInstalledRepo[] = [];
+
+      for (const installation of installations) {
+        const instToken = yield* createInstallationToken(installation.id);
+        const list = yield* githubJson(
+          GitHubInstallationReposSchema,
+          "/installation/repositories?per_page=100",
+          { method: "GET", token: instToken },
+        );
+
+        for (const item of list.repositories) {
+          repos.push({
+            fullName: item.full_name,
+            installationId: installation.id,
+            isPrivate: item.private,
+          });
+        }
+      }
+
+      repos.sort((left, right) => left.fullName.localeCompare(right.fullName));
+
+      return {
+        configured: true,
+        slug: appMeta.slug,
+        installUrl: `https://github.com/apps/${appMeta.slug}/installations/new`,
+        repos,
+      };
+    });
+  };
+
+  const syncProject = (
+    repo: TriRepoService,
+    project: Project,
+  ): Effect.Effect<GitHubSyncBackfillResponse, GitHubApiError | RepoError> =>
+    Effect.gen(function* () {
+      const coords = yield* requireRepo(project);
+      const token = yield* createInstallationToken(project.githubInstallationId);
+      const base = `/repos/${encodeURIComponent(coords.owner)}/${encodeURIComponent(coords.name)}`;
+
+      const pulls = yield* githubJson(GitHubPullListSchema, `${base}/pulls?state=open&per_page=50`, {
+        method: "GET",
+        token,
+      });
+
+      let syncedPrs = 0;
+
+      for (const pr of pulls) {
+        yield* repo.upsertPullRequest(
+          prUpsertInput(project.id, { ...pr, user: pr.user ?? { login: "unknown" } }),
+          "github-sync",
+        );
+
+        syncedPrs += 1;
+      }
+
+      const ghIssues = yield* githubJson(
+        GitHubIssueListSchema,
+        `${base}/issues?state=open&per_page=50`,
+        { method: "GET", token },
+      );
+
+      let syncedIssues = 0;
+
+      for (const ghIssue of ghIssues) {
+        if (ghIssue.pull_request !== undefined) {
+          continue;
+        }
+
+        const existing = yield* repo.findIssueByGithubNumber(project.id, ghIssue.number);
+        const labels = (ghIssue.labels ?? []).map((item) => item.name);
+
+        if (existing === null) {
+          yield* repo.createIssue(
+            {
+              projectId: project.id,
+              title: ghIssue.title,
+              bodyMd: ghIssue.body ?? "",
+              status: "todo",
+              priority: "none",
+              labels,
+              githubIssueNumber: ghIssue.number,
+              githubSyncEnabled: true,
+            },
+            "github-sync",
+          );
+          syncedIssues += 1;
+        }
+      }
+
+      return { syncedPrs, syncedIssues };
+    });
+
   return {
     createInstallationToken,
     createIssue,
@@ -817,6 +1004,8 @@ export const gitHubAppForEnv = (env: Env): GitHubAppService => {
     mergePr,
     updatePrBranch,
     rerunFailedChecks,
+    getAppInfo,
+    syncProject,
   };
 };
 
