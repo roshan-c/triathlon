@@ -5,10 +5,10 @@
   "private": true,
   "scripts": {
     "dev": "cf dev",
-    "deploy": "cf deploy",
+    "deploy": "cf deploy --prebuilt --mode production",
     "db:migrate:local": "CI=1 cf d1 migrations apply 11111111-1111-4111-8111-111111111111 --local --dir ./migrations",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit"
+    "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
     "@triathlon/protocol": "workspace:*",

@@ -11,13 +11,21 @@ export default defineConfig(({ mode }) => {
       entrypoint,
       compatibilityDate: "2026-12-01",
       compatibilityFlags: ["nodejs_compat"],
+      assets: {
+        notFoundHandling: "single-page-application",
+        runWorkerFirst: ["/api/*", "/webhooks/*", "/mcp"],
+      },
       exports: {
         SyncHub: exports.durableObject({ storage: "sqlite" }),
       },
       env: {
+        ASSETS: bindings.assets(),
         DB: bindings.d1({
           name: isProd ? "triathlon-db" : "triathlon-db-dev",
-          id: process.env.CLOUDFLARE_D1_DATABASE_ID ?? "11111111-1111-4111-8111-111111111111",
+          id:
+            process.env.D1_DATABASE_ID ??
+            process.env.CLOUDFLARE_D1_DATABASE_ID ??
+            "11111111-1111-4111-8111-111111111111",
         }),
         SYNC_HUB: bindings.durableObject({
           worker: workerName,
