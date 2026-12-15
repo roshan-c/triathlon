@@ -1,0 +1,18 @@
+{
+  "name": "@triathlon/cli",
+  "version": "4.0.0",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "tri": "./dist/index.js"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@triathlon/protocol": "workspace:*",
+    "effect": "^4.2.1",
+    "yaml": "^2.9.1"
+  }
+}

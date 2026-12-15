@@ -1,0 +1,275 @@
+import { CircleAlert, CircleDot, FileText, GitPullRequest, Plus, Settings, X } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import type { Issue } from "@triathlon/protocol";
+import { AuthGate } from "./components/AuthGate";
+import { DocumentsView } from "./components/DocumentsView";
+import { IssuesView } from "./components/IssuesView";
+import { NewIssueModal } from "./components/NewIssueModal";
+import { PrsView } from "./components/PrsView";
+import { SettingsView } from "./components/SettingsView";
+import { Sidebar } from "./components/Sidebar";
+import { BrandMark } from "./components/ui";
+import { isEditableEventTarget } from "./lib/format";
+import { setError, useAppState } from "./lib/store";
+import type { View } from "./lib/store";
+import { applyTheme, readStoredTheme } from "./lib/theme";
+import type { ThemeMode } from "./lib/theme";
+
+function Workspace() {
+  const state = useAppState();
+  const [view, setView] = useState<View>("issues");
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [issueQuery, setIssueQuery] = useState("");
+  const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
+  const [selectedPrId, setSelectedPrId] = useState<string | null>(null);
+  const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(null);
+  const [newIssueOpen, setNewIssueOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>(() => readStoredTheme());
+
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
+
+  useEffect(() => {
+    if (activeProjectId === null) return;
+
+    const exists = state.projects.some((project) => project.id === activeProjectId);
+
+    if (!exists) setActiveProjectId(null);
+  }, [activeProjectId, state.projects]);
+
+  const openNewIssue = useCallback(() => {
+    if (state.projects.length === 0) {
+      setView("settings");
+
+      return;
+    }
+
+    setNewIssueOpen(true);
+  }, [state.projects.length]);
+
+  const handleQueryChange = useCallback((value: string) => {
+    setIssueQuery(value);
+    setView("issues");
+  }, []);
+
+  const handleViewChange = useCallback((nextView: View) => {
+    setView(nextView);
+
+    if (nextView === "issues") setSelectedIssueId(null);
+
+    if (nextView === "prs") setSelectedPrId(null);
+  }, []);
+
+  const handleIssueCreated = useCallback((issue: Issue) => {
+    setNewIssueOpen(false);
+    setIssueQuery("");
+    setActiveProjectId((current) => (current === null ? null : issue.projectId));
+    setView("issues");
+    setSelectedIssueId(issue.id);
+  }, []);
+
+  const handleProjectChange = useCallback((projectId: string | null) => {
+    setActiveProjectId(projectId);
+    setSelectedIssueId(null);
+    setSelectedPrId(null);
+    setSelectedDocumentId(null);
+  }, []);
+
+  const openIssue = useCallback((issueId: string) => {
+    setView("issues");
+    setSelectedIssueId(issueId);
+  }, []);
+
+  const openPr = useCallback((prId: string) => {
+    setView("prs");
+    setSelectedPrId(prId);
+  }, []);
+
+  const openDocument = useCallback((docId: string) => {
+    setView("documents");
+    setSelectedDocumentId(docId);
+  }, []);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        document.getElementById("global-search")?.focus();
+
+        return;
+      }
+
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+      if (isEditableEventTarget(event.target)) return;
+
+      if (event.key === "c" && !newIssueOpen) {
+        event.preventDefault();
+        openNewIssue();
+
+        return;
+      }
+
+      if (event.key === "/") {
+        event.preventDefault();
+        document.getElementById("global-search")?.focus();
+      }
+    }
+
+    window.addEventListener("keydown", onKeyDown);
+
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [newIssueOpen, openNewIssue]);
+
+  return (
+    <div className="flex h-full min-h-0 bg-app text-fg">
+      <Sidebar
+        view={view}
+        onViewChange={handleViewChange}
+        activeProjectId={activeProjectId}
+        onProjectChange={handleProjectChange}
+        onNewIssue={openNewIssue}
+        query={issueQuery}
+        onQueryChange={handleQueryChange}
+        theme={theme}
+        onToggleTheme={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-sidebar px-2.5 md:hidden">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-accent-soft text-accent">
+            <BrandMark size={14} />
+          </span>
+
+          <select
+            value={activeProjectId ?? "all"}
+            onChange={(event) =>
+              handleProjectChange(event.target.value === "all" ? null : event.target.value)
+            }
+            aria-label="Active project"
+            className="field h-8 w-[120px] text-[11.5px]"
+          >
+            <option value="all">All projects</option>
+            {state.projects.map((project) => (
+              <option key={project.id} value={project.id}>
+                {project.name}
+              </option>
+            ))}
+          </select>
+
+          <div className="flex-1" />
+
+          <button
+            type="button"
+            onClick={() => handleViewChange("issues")}
+            className={`btn btn-icon h-8 w-8 ${view === "issues" ? "btn-secondary" : "btn-ghost"}`}
+            aria-label="Issues"
+          >
+            <CircleDot size={15} />
+          </button>
+          <button
+            type="button"
+            onClick={() => handleViewChange("prs")}
+            className={`btn btn-icon h-8 w-8 ${view === "prs" ? "btn-secondary" : "btn-ghost"}`}
+            aria-label="Pull requests"
+          >
+            <GitPullRequest size={15} />
+          </button>
+          <button
+            type="button"
+            onClick={() => handleViewChange("documents")}
+            className={`btn btn-icon h-8 w-8 ${view === "documents" ? "btn-secondary" : "btn-ghost"}`}
+            aria-label="Documents"
+          >
+            <FileText size={15} />
+          </button>
+          <button
+            type="button"
+            onClick={() => handleViewChange("settings")}
+            className={`btn btn-icon h-8 w-8 ${view === "settings" ? "btn-secondary" : "btn-ghost"}`}
+            aria-label="Settings"
+          >
+            <Settings size={15} />
+          </button>
+          <button
+            type="button"
+            onClick={openNewIssue}
+            className="btn btn-primary btn-icon h-8 w-8"
+            aria-label="New issue"
+          >
+            <Plus size={15} />
+          </button>
+        </header>
+
+        {state.error !== null && (
+          <div className="flex shrink-0 items-center gap-2 border-b border-danger/30 bg-danger-soft px-4 py-2 text-xs text-danger">
+            <CircleAlert size={14} className="shrink-0" />
+            <span className="min-w-0 flex-1 truncate">{state.error}</span>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              className="rounded p-0.5 hover:bg-danger/10"
+              aria-label="Dismiss error"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
+        <main className="min-h-0 flex-1 overflow-hidden">
+          {view === "issues" && (
+            <IssuesView
+              activeProjectId={activeProjectId}
+              query={issueQuery}
+              onQueryChange={handleQueryChange}
+              selectedIssueId={selectedIssueId}
+              onSelectIssue={setSelectedIssueId}
+              onOpenPr={openPr}
+              onOpenDocument={openDocument}
+              onNewIssue={openNewIssue}
+              keyboardEnabled={!newIssueOpen}
+            />
+          )}
+
+          {view === "prs" && (
+            <PrsView
+              activeProjectId={activeProjectId}
+              selectedPrId={selectedPrId}
+              onSelectPr={setSelectedPrId}
+              onOpenIssue={openIssue}
+            />
+          )}
+
+          {view === "documents" && (
+            <DocumentsView
+              activeProjectId={activeProjectId}
+              selectedDocumentId={selectedDocumentId}
+              onSelectDocument={setSelectedDocumentId}
+              onOpenIssue={openIssue}
+            />
+          )}
+
+          {view === "settings" && <SettingsView />}
+        </main>
+      </div>
+
+      {newIssueOpen && (
+        <NewIssueModal
+          projects={state.projects}
+          defaultProjectId={activeProjectId}
+          onClose={() => setNewIssueOpen(false)}
+          onCreated={handleIssueCreated}
+        />
+      )}
+    </div>
+  );
+}
+
+export function App() {
+  return (
+    <AuthGate>
+      <Workspace />
+    </AuthGate>
+  );
+}

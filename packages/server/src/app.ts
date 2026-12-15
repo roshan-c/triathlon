@@ -1,0 +1,849 @@
+import { Effect, Schema } from "effect";
+import { Hono } from "hono";
+
+import {
+  ConflictError,
+  CreateDocumentInput,
+  CreateIssueInput,
+  CreateProjectInput,
+  CreateTokenInput,
+  GitHubApiError,
+  IssueStatus,
+  LinkDocumentIssueInput,
+  MergePrInput,
+  NotFoundError,
+  PrState,
+  StorageError,
+  SubmitPrReviewInput,
+  TriPushRequest,
+  UnauthorizedError,
+  UpdateDocumentInput,
+  UpdateIssueInput,
+  UpdateProjectInput,
+  ValidationError,
+} from "@triathlon/protocol";
+
+import type { EntityType, Issue, Project, PullRequest } from "@triathlon/protocol";
+import type { Env } from "./env.ts";
+
+import {
+  anonymousAuthContext,
+  clearOAuthStateCookieHeader,
+  devAuthContext,
+  clearSessionCookieHeader,
+  hashToken,
+  isDevBypass,
+  OAUTH_STATE_COOKIE_NAME,
+  oauthStateCookieHeader,
+  parseCookieHeader,
+  randomHex,
+  requiresAuthentication,
+  SESSION_COOKIE_NAME,
+  sessionCookieHeader,
+  sessionSecretFor,
+  signSession,
+  verifySession,
+} from "./auth.ts";
+import type { AuthContext } from "./auth.ts";
+import { gitHubAppForEnv, processGitHubWebhook, verifyWebhookSignature } from "./github.ts";
+import { handleMcpRequest } from "./mcp.ts";
+import type { MutationResult, RepoError, TriRepoService } from "./repo.ts";
+import { triRepoForDb } from "./repo.ts";
+import { publishDelta } from "./sync-hub.ts";
+
+export interface AppVariables {
+  auth: AuthContext;
+}
+
+export interface AppEnv {
+  Bindings: Env;
+  Variables: AppVariables;
+}
+
+const CommentBodyInput = Schema.Struct({
+  author: Schema.optionalKey(Schema.String),
+  bodyMd: Schema.String,
+});
+
+const GitHubOAuthTokenSchema = Schema.Struct({
+  access_token: Schema.optionalKey(Schema.String),
+  error: Schema.optionalKey(Schema.String),
+  error_description: Schema.optionalKey(Schema.String),
+});
+
+const GitHubUserSchema = Schema.Struct({
+  login: Schema.String,
+});
+
+const runEffect = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect);
+
+type AppRequestSchema =
+  | typeof CreateTokenInput
+  | typeof TriPushRequest
+  | typeof CreateProjectInput
+  | typeof UpdateProjectInput
+  | typeof CreateIssueInput
+  | typeof UpdateIssueInput
+  | typeof CommentBodyInput
+  | typeof CreateDocumentInput
+  | typeof LinkDocumentIssueInput
+  | typeof UpdateDocumentInput
+  | typeof SubmitPrReviewInput
+  | typeof MergePrInput;
+
+const decodeJson = <S extends AppRequestSchema>(text: string, schema: S): S["Type"] => {
+  try {
+    return Schema.decodeUnknownSync(schema)(JSON.parse(text));
+  } catch {
+    throw new ValidationError({ message: "Invalid JSON request body" });
+  }
+};
+
+const decodePrState = (value: string): PrState => {
+  try {
+    return Schema.decodeUnknownSync(PrState)(value);
+  } catch {
+    throw new ValidationError({ message: `Invalid pull request state: ${value}`, field: "state" });
+  }
+};
+
+const decodeIssueStatus = (value: string): IssueStatus => {
+  try {
+    return Schema.decodeUnknownSync(IssueStatus)(value);
+  } catch {
+    throw new ValidationError({ message: `Invalid issue status: ${value}`, field: "status" });
+  }
+};
+
+const isProduction = (env: Env): boolean => env.ENVIRONMENT === "production";
+
+const broadcastMutation = async <A>(
+  env: Env,
+  result: MutationResult<A>,
+  entityType: EntityType,
+  entityId: string,
+  action: string,
+): Promise<void> => {
+  if (result.seq <= 0) {
+    return;
+  }
+
+  await publishDelta(env, {
+    type: "delta",
+    seq: result.seq,
+    projectId: result.projectId,
+    entityType,
+    entityId,
+    action,
+  });
+};
+
+const syncIssueOutbound = async (env: Env, repo: TriRepoService, issue: Issue): Promise<void> => {
+  if (!issue.githubSyncEnabled) {
+    return;
+  }
+
+  try {
+    const project = await runEffect(repo.getProject(issue.projectId));
+
+    if (project.githubRepo === null || project.githubInstallationId === null) {
+      return;
+    }
+
+    const github = gitHubAppForEnv(env);
+
+    if (issue.githubIssueNumber === null) {
+      const created = await runEffect(
+        github.createIssue(project, {
+          title: issue.title,
+          body: issue.bodyMd,
+          labels: issue.labels,
+        }),
+      );
+
+      await runEffect(repo.updateIssue(issue.id, { githubIssueNumber: created.number }, "github"));
+    } else {
+      await runEffect(github.updateIssue(project, issue.githubIssueNumber, issue));
+    }
+  } catch {
+    // Outbound sync is best-effort; local changes still persist.
+  }
+};
+
+const syncCommentOutbound = async (
+  env: Env,
+  repo: TriRepoService,
+  issue: Issue,
+  bodyMd: string,
+): Promise<void> => {
+  if (!issue.githubSyncEnabled || issue.githubIssueNumber === null) {
+    return;
+  }
+
+  try {
+    const project = await runEffect(repo.getProject(issue.projectId));
+
+    if (project.githubRepo === null || project.githubInstallationId === null) {
+      return;
+    }
+
+    const github = gitHubAppForEnv(env);
+
+    await runEffect(github.createComment(project, issue.githubIssueNumber, bodyMd));
+  } catch {
+    // Outbound sync is best-effort.
+  }
+};
+
+const loadPrWithProject = (
+  repo: TriRepoService,
+  idOrNumber: string,
+): Effect.Effect<{ readonly pr: PullRequest; readonly project: Project }, RepoError> =>
+  Effect.gen(function* () {
+    const pr = yield* repo.getPullRequest(idOrNumber);
+    const project = yield* repo.getProject(pr.projectId);
+
+    return { pr, project };
+  });
+
+const reviewStateForEvent = (event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT") => {
+  if (event === "APPROVE") {
+    return "approved";
+  }
+
+  if (event === "REQUEST_CHANGES") {
+    return "changes_requested";
+  }
+
+  return "commented";
+};
+
+export const createApp = () => {
+  const app = new Hono<AppEnv>();
+
+  app.use("*", async (c, next) => {
+    const env = c.env;
+    const auth = isDevBypass(env) ? devAuthContext(env) : await authenticateRequest(c.req.raw, env);
+    c.set("auth", auth);
+
+    if (c.req.method !== "OPTIONS" && requiresAuthentication(c.req.path) && !auth.authenticated) {
+      return c.json({ error: "Unauthorized", code: "UNAUTHORIZED" }, 401);
+    }
+
+    await next();
+  });
+
+  app.onError((err, c) => {
+    if (err instanceof NotFoundError) {
+      return c.json({ error: err.message, code: "NOT_FOUND" }, 404);
+    }
+
+    if (err instanceof ConflictError) {
+      return c.json({ error: err.message, code: "CONFLICT" }, 409);
+    }
+
+    if (err instanceof ValidationError) {
+      return c.json({ error: err.message, code: "VALIDATION_ERROR" }, 400);
+    }
+
+    if (err instanceof UnauthorizedError) {
+      return c.json({ error: err.message, code: "UNAUTHORIZED" }, 401);
+    }
+
+    if (err instanceof GitHubApiError) {
+      return c.json({ error: err.message, code: "GITHUB_API_ERROR" }, 502);
+    }
+
+    if (err instanceof StorageError) {
+      return c.json({ error: err.message, code: "STORAGE_ERROR" }, 500);
+    }
+
+    return c.json({ error: err.message, code: "INTERNAL_ERROR" }, 500);
+  });
+
+  app.get("/api/auth/me", (c) => {
+    const auth = c.get("auth");
+
+    return c.json({ authenticated: auth.authenticated, login: auth.login });
+  });
+
+  app.get("/api/auth/github/login", (c) => {
+    const env = c.env;
+    const clientId = env.GITHUB_OAUTH_CLIENT_ID;
+    const clientSecret = env.GITHUB_OAUTH_CLIENT_SECRET;
+
+    if (clientId === undefined || clientSecret === undefined) {
+      return c.json({ error: "GitHub OAuth is not configured", code: "OAUTH_NOT_CONFIGURED" }, 503);
+    }
+
+    const state = randomHex(16);
+    const requestUrl = new URL(c.req.url);
+    const redirectUri = `${requestUrl.origin}/api/auth/github/callback`;
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      scope: "read:user user:email",
+      state,
+    });
+
+    const headers = new Headers();
+
+    headers.set("Location", `https://github.com/login/oauth/authorize?${params.toString()}`);
+    headers.append("Set-Cookie", oauthStateCookieHeader(state, isProduction(env)));
+
+    return new Response(null, { status: 302, headers });
+  });
+
+  app.get("/api/auth/github/callback", async (c) => {
+    const env = c.env;
+    const code = c.req.query("code");
+    const state = c.req.query("state");
+    const cookieState = parseCookieHeader(c.req.header("cookie"), OAUTH_STATE_COOKIE_NAME);
+
+    if (
+      code === undefined ||
+      code.length === 0 ||
+      state === undefined ||
+      state.length === 0 ||
+      cookieState === null ||
+      cookieState !== state
+    ) {
+      return c.json(
+        { error: "Invalid OAuth state or missing code", code: "OAUTH_STATE_INVALID" },
+        400,
+      );
+    }
+
+    const clientId = env.GITHUB_OAUTH_CLIENT_ID;
+    const clientSecret = env.GITHUB_OAUTH_CLIENT_SECRET;
+
+    if (clientId === undefined || clientSecret === undefined) {
+      return c.json({ error: "GitHub OAuth is not configured", code: "OAUTH_NOT_CONFIGURED" }, 503);
+    }
+
+    const tokenResponse = await fetch("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        client_secret: clientSecret,
+        code,
+      }),
+    });
+
+    if (!tokenResponse.ok) {
+      return c.json({ error: "GitHub OAuth token exchange failed" }, 502);
+    }
+
+    let accessToken: string | undefined;
+
+    try {
+      const tokenPayload = Schema.decodeUnknownSync(GitHubOAuthTokenSchema)(
+        await tokenResponse.json(),
+      );
+
+      accessToken = tokenPayload.access_token;
+    } catch {
+      return c.json({ error: "Invalid GitHub OAuth token response" }, 502);
+    }
+
+    if (accessToken === undefined) {
+      return c.json({ error: "GitHub OAuth did not return an access token" }, 401);
+    }
+
+    const userResponse = await fetch("https://api.github.com/user", {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "triathlon-server",
+      },
+    });
+
+    if (!userResponse.ok) {
+      return c.json({ error: "Failed to load GitHub user" }, 502);
+    }
+
+    let login: string;
+
+    try {
+      const user = Schema.decodeUnknownSync(GitHubUserSchema)(await userResponse.json());
+
+      login = user.login;
+    } catch {
+      return c.json({ error: "Invalid GitHub user response" }, 502);
+    }
+
+    const allowedLogin = env.ALLOWED_GITHUB_LOGIN;
+
+    if (
+      allowedLogin === undefined ||
+      allowedLogin.trim().length === 0 ||
+      login.toLowerCase() !== allowedLogin.trim().toLowerCase()
+    ) {
+      return c.json(
+        {
+          error: "GitHub account is not allowed to access this Triathlon instance",
+          code: "FORBIDDEN",
+        },
+        403,
+      );
+    }
+
+    const session = await signSession(login, sessionSecretFor(env));
+    const headers = new Headers();
+
+    headers.set("Location", "/");
+    headers.append("Set-Cookie", sessionCookieHeader(session, isProduction(env)));
+    headers.append("Set-Cookie", clearOAuthStateCookieHeader(isProduction(env)));
+
+    return new Response(null, { status: 302, headers });
+  });
+
+  app.post("/api/auth/logout", (c) => {
+    const response = c.json({ ok: true });
+
+    response.headers.append("Set-Cookie", clearSessionCookieHeader(isProduction(c.env)));
+
+    return response;
+  });
+
+  app.get("/api/tokens", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const tokens = await runEffect(repo.listTokens());
+
+    return c.json(tokens);
+  });
+
+  app.post("/api/tokens", async (c) => {
+    const input = decodeJson(await c.req.text(), CreateTokenInput);
+    const repo = triRepoForDb(c.env.DB);
+    const response = await runEffect(repo.createToken(input.name));
+
+    return c.json(response, 201);
+  });
+
+  app.delete("/api/tokens/:id", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+
+    await runEffect(repo.revokeToken(c.req.param("id")));
+
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/sync", async (c) => {
+    const sinceRaw = c.req.query("since") ?? "0";
+    const sinceNumber = Number(sinceRaw);
+    const sinceSeq = Number.isFinite(sinceNumber) && sinceNumber > 0 ? Math.floor(sinceNumber) : 0;
+    const projectId = c.req.query("projectId");
+    const repo = triRepoForDb(c.env.DB);
+    const response = await runEffect(repo.getSyncSince(sinceSeq, projectId));
+
+    return c.json(response);
+  });
+
+  app.post("/api/push", async (c) => {
+    const forceQuery = c.req.query("force");
+    const force = forceQuery === "true" || forceQuery === "1";
+    const request = decodeJson(await c.req.text(), TriPushRequest);
+    const repo = triRepoForDb(c.env.DB);
+
+    const response = await runEffect(repo.applyTriPush(request, c.get("auth").actor, force));
+
+    if (response.seq > 0) {
+      await publishDelta(c.env, {
+        type: "delta",
+        seq: response.seq,
+        projectId: request.projectId,
+        entityType: "project",
+        entityId: request.projectId,
+        action: "pushed",
+      });
+    }
+
+    return c.json(response);
+  });
+
+  app.get("/api/ws", (c) => {
+    const id = c.env.SYNC_HUB.idFromName("global");
+    const stub = c.env.SYNC_HUB.get(id);
+
+    return stub.fetch(c.req.raw);
+  });
+
+  app.get("/api/projects", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const projects = await runEffect(repo.listProjects());
+
+    return c.json(projects);
+  });
+
+  app.post("/api/projects", async (c) => {
+    const input = decodeJson(await c.req.text(), CreateProjectInput);
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.createProject(input, c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "project", result.value.id, "created");
+
+    return c.json(result.value, 201);
+  });
+
+  app.patch("/api/projects/:id", async (c) => {
+    const input = decodeJson(await c.req.text(), UpdateProjectInput);
+    const repo = triRepoForDb(c.env.DB);
+
+    const result = await runEffect(
+      repo.updateProject(c.req.param("id"), input, c.get("auth").actor),
+    );
+
+    await broadcastMutation(c.env, result, "project", result.value.id, "updated");
+
+    return c.json(result.value);
+  });
+
+  app.delete("/api/projects/:id", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.deleteProject(c.req.param("id"), c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "project", result.value.id, "deleted");
+
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/issues", async (c) => {
+    const statusRaw = c.req.query("status");
+
+    const status =
+      statusRaw === undefined || statusRaw.length === 0 ? undefined : decodeIssueStatus(statusRaw);
+
+    const repo = triRepoForDb(c.env.DB);
+
+    const issues = await runEffect(
+      repo.listIssues({ projectId: c.req.query("projectId"), status }),
+    );
+
+    return c.json(issues);
+  });
+
+  app.post("/api/issues", async (c) => {
+    const input = decodeJson(await c.req.text(), CreateIssueInput);
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.createIssue(input, c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "issue", result.value.id, "created");
+    await syncIssueOutbound(c.env, repo, result.value);
+
+    return c.json(result.value, 201);
+  });
+
+  app.get("/api/issues/:id", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const detail = await runEffect(repo.getIssue(c.req.param("id")));
+
+    return c.json(detail);
+  });
+
+  app.patch("/api/issues/:id", async (c) => {
+    const input = decodeJson(await c.req.text(), UpdateIssueInput);
+    const repo = triRepoForDb(c.env.DB);
+
+    const result = await runEffect(repo.updateIssue(c.req.param("id"), input, c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "issue", result.value.id, "updated");
+    await syncIssueOutbound(c.env, repo, result.value);
+
+    return c.json(result.value);
+  });
+
+  app.delete("/api/issues/:id", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.deleteIssue(c.req.param("id"), c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "issue", result.value.id, "deleted");
+
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/issues/:id/comments", async (c) => {
+    const body = decodeJson(await c.req.text(), CommentBodyInput);
+    const issueId = c.req.param("id");
+    const repo = triRepoForDb(c.env.DB);
+    const issue = await runEffect(repo.getIssueEntity(issueId));
+
+    const result = await runEffect(
+      repo.addComment(
+        {
+          issueId: issue.id,
+          author: body.author,
+          bodyMd: body.bodyMd,
+        },
+        c.get("auth").actor,
+      ),
+    );
+
+    await broadcastMutation(c.env, result, "comment", result.value.id, "created");
+    await syncCommentOutbound(c.env, repo, issue, body.bodyMd);
+
+    return c.json(result.value, 201);
+  });
+
+  app.get("/api/documents", async (c) => {
+    const parentParam = c.req.query("parentId");
+    let parentId: string | null | undefined;
+    const repo = triRepoForDb(c.env.DB);
+
+    if (parentParam === undefined) {
+      parentId = undefined;
+    } else if (parentParam === "" || parentParam === "root" || parentParam === "null") {
+      parentId = null;
+    } else {
+      parentId = parentParam;
+    }
+
+    const documents = await runEffect(
+      repo.listDocuments({ projectId: c.req.query("projectId"), parentId }),
+    );
+
+    return c.json(documents);
+  });
+
+  app.post("/api/documents", async (c) => {
+    const input = decodeJson(await c.req.text(), CreateDocumentInput);
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.createDocument(input, c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "document", result.value.id, "created");
+
+    return c.json(result.value, 201);
+  });
+
+  app.post("/api/documents/links", async (c) => {
+    const input = decodeJson(await c.req.text(), LinkDocumentIssueInput);
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.linkDocumentIssue(input, c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "document", input.documentId, "linked");
+
+    return c.json(result.value);
+  });
+
+  app.delete("/api/documents/links", async (c) => {
+    const input = decodeJson(await c.req.text(), LinkDocumentIssueInput);
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.unlinkDocumentIssue(input, c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "document", input.documentId, "unlinked");
+
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/documents/:id", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.getDocument(c.req.param("id"), c.req.query("projectId")));
+
+    return c.json({ ...result.document, linkedIssueIds: result.linkedIssueIds });
+  });
+
+  app.patch("/api/documents/:id", async (c) => {
+    const input = decodeJson(await c.req.text(), UpdateDocumentInput);
+    const repo = triRepoForDb(c.env.DB);
+
+    const result = await runEffect(
+      repo.updateDocument(c.req.param("id"), input, c.get("auth").actor),
+    );
+
+    await broadcastMutation(c.env, result, "document", result.value.id, "updated");
+
+    return c.json(result.value);
+  });
+
+  app.delete("/api/documents/:id", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.deleteDocument(c.req.param("id"), c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "document", result.value.id, "deleted");
+
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/prs", async (c) => {
+    const stateRaw = c.req.query("state");
+
+    const state =
+      stateRaw === undefined || stateRaw.length === 0 ? undefined : decodePrState(stateRaw);
+
+    const repo = triRepoForDb(c.env.DB);
+
+    const pullRequests = await runEffect(
+      repo.listPullRequests({ projectId: c.req.query("projectId"), state }),
+    );
+
+    return c.json(pullRequests);
+  });
+
+  app.get("/api/prs/:id", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const { pr, project } = await runEffect(loadPrWithProject(repo, c.req.param("id")));
+
+    if (project.githubRepo === null || project.githubInstallationId === null) {
+      return c.json({ pr, files: [], comments: [], checks: [], diffText: "" });
+    }
+
+    const github = gitHubAppForEnv(c.env);
+    const detail = await runEffect(github.getPrDetail(project, pr));
+
+    return c.json(detail);
+  });
+
+  app.post("/api/prs/:id/reviews", async (c) => {
+    const input = decodeJson(await c.req.text(), SubmitPrReviewInput);
+    const repo = triRepoForDb(c.env.DB);
+    const { pr, project } = await runEffect(loadPrWithProject(repo, c.req.param("id")));
+    const github = gitHubAppForEnv(c.env);
+
+    await runEffect(github.submitPrReview(project, pr, input));
+
+    const updated = await runEffect(
+      repo.updatePullRequestReviewState(
+        project.id,
+        pr.githubNumber,
+        reviewStateForEvent(input.event),
+        c.get("auth").actor,
+      ),
+    );
+
+    await broadcastMutation(c.env, updated, "pull_request", updated.value.id, "reviewed");
+
+    return c.json({ ok: true, pr: updated.value });
+  });
+
+  app.post("/api/prs/:id/merge", async (c) => {
+    const input = decodeJson(await c.req.text(), MergePrInput);
+    const repo = triRepoForDb(c.env.DB);
+    const { pr, project } = await runEffect(loadPrWithProject(repo, c.req.param("id")));
+    const github = gitHubAppForEnv(c.env);
+
+    await runEffect(github.mergePr(project, pr, input.method));
+
+    const updated = await runEffect(
+      repo.updatePullRequestState(project.id, pr.githubNumber, "merged", c.get("auth").actor),
+    );
+
+    await broadcastMutation(c.env, updated, "pull_request", updated.value.id, "merged");
+
+    return c.json({ ok: true, pr: updated.value });
+  });
+
+  app.post("/api/prs/:id/rebase", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const { pr, project } = await runEffect(loadPrWithProject(repo, c.req.param("id")));
+    const github = gitHubAppForEnv(c.env);
+
+    await runEffect(github.updatePrBranch(project, pr));
+
+    return c.json({ ok: true, pr });
+  });
+
+  app.post("/api/prs/:id/rerun-checks", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const { pr, project } = await runEffect(loadPrWithProject(repo, c.req.param("id")));
+    const github = gitHubAppForEnv(c.env);
+    const rerunRunIds = await runEffect(github.rerunFailedChecks(project, pr));
+
+    return c.json({ ok: true, rerunRunIds });
+  });
+
+  app.post("/webhooks/github", async (c) => {
+    const secret = c.env.GITHUB_WEBHOOK_SECRET;
+
+    if (secret === undefined || secret.length === 0) {
+      return c.json(
+        { error: "Webhook secret is not configured", code: "WEBHOOK_NOT_CONFIGURED" },
+        503,
+      );
+    }
+
+    const signature = c.req.header("x-hub-signature-256") ?? null;
+    const payloadText = await c.req.text();
+    const valid = await verifyWebhookSignature(payloadText, signature, secret);
+
+    if (!valid) {
+      return c.json({ error: "Invalid webhook signature", code: "INVALID_SIGNATURE" }, 401);
+    }
+
+    const eventName = c.req.header("x-github-event") ?? "";
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(processGitHubWebhook(repo, eventName, payloadText));
+
+    return c.json({ ok: true, handled: result.handled, event: result.event });
+  });
+
+  app.all("/mcp", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+
+    return handleMcpRequest(c.req.raw, repo, c.get("auth").actor);
+  });
+
+  app.notFound((c) => {
+    if (c.env.ASSETS) {
+      return c.env.ASSETS.fetch(c.req.raw);
+    }
+
+    return c.json({ error: "Not found" }, 404);
+  });
+
+  return app;
+};
+
+const authenticateRequest = async (request: Request, env: Env): Promise<AuthContext> => {
+  const authorization = request.headers.get("authorization");
+
+  if (authorization !== null && authorization.startsWith("Bearer ")) {
+    const token = authorization.slice("Bearer ".length).trim();
+
+    if (token.startsWith("tri_")) {
+      const repo = triRepoForDb(env.DB);
+
+      try {
+        const tokenHash = await hashToken(token);
+        const tokenInfo = await runEffect(repo.verifyHash(tokenHash));
+
+        if (tokenInfo !== null) {
+          return {
+            authenticated: true,
+            login: null,
+            actor: `token:${tokenInfo.name}`,
+            method: "token",
+          };
+        }
+      } catch {
+        return anonymousAuthContext();
+      }
+    }
+  }
+
+  const sessionCookie = parseCookieHeader(
+    request.headers.get("cookie") ?? undefined,
+    SESSION_COOKIE_NAME,
+  );
+
+  if (sessionCookie !== null) {
+    const payload = await verifySession(sessionCookie, sessionSecretFor(env));
+
+    if (payload !== null) {
+      return {
+        authenticated: true,
+        login: payload.login,
+        actor: payload.login,
+        method: "session",
+      };
+    }
+  }
+
+  return anonymousAuthContext();
+};
+
+export const app = createApp();
