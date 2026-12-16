@@ -757,8 +757,11 @@ fn documents_view(s: &AppState, k: &Kit) -> El {
         );
 
     let mut list_pane = col()
+        .key("docs-list")
         .w(230.0)
         .h_full()
+        .min_h(0.0)
+        .shrink()
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
         .fill(k.c.bg_base)
         .padding(8.0)
@@ -816,7 +819,15 @@ fn documents_view(s: &AppState, k: &Kit) -> El {
             ),
     };
 
-    root.child(row().w_full().grow(1.0).shrink().child(list_pane).child(detail_pane))
+    root.child(
+        row()
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(list_pane)
+            .child(detail_pane),
+    )
 }
 
 fn document_detail_pane(s: &AppState, doc: &Document, k: &Kit) -> El {
@@ -867,8 +878,12 @@ fn document_detail_pane(s: &AppState, doc: &Document, k: &Kit) -> El {
 
     if s.doc_mode == DocMode::Edit {
         return col()
+            .w(0.0)
             .grow(1.0)
+            .min_w(0.0)
             .h_full()
+            .min_h(0.0)
+            .shrink()
             .padding(20.0)
             .gap(12.0)
             .child(
@@ -893,8 +908,13 @@ fn document_detail_pane(s: &AppState, doc: &Document, k: &Kit) -> El {
     }
 
     col()
+        .key(format!("doc-detail-scroll-{}", doc.id))
+        .w(0.0)
         .grow(1.0)
+        .min_w(0.0)
         .h_full()
+        .min_h(0.0)
+        .shrink()
         .scroll(ScrollSpec { stick_bottom: false })
         .padding(28.0)
         .gap(12.0)

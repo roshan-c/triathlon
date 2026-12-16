@@ -654,8 +654,11 @@ fn document_detail_view(s: &AppState, doc: &Document, k: &Kit) -> El {
     }
 
     col()
+        .key(format!("ios-doc-detail-scroll-{}", doc.id))
         .w_full()
         .h_full()
+        .min_h(0.0)
+        .shrink()
         .scroll(ScrollSpec { stick_bottom: false })
         .padding(16.0)
         .gap(12.0)
@@ -788,8 +791,11 @@ fn settings_tab(s: &AppState, k: &Kit) -> El {
     }
 
     col()
+        .key("ios-settings-scroll")
         .w_full()
         .h_full()
+        .min_h(0.0)
+        .shrink()
         .scroll(ScrollSpec { stick_bottom: false })
         .padding(16.0)
         .child(card)

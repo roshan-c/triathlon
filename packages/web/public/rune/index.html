@@ -167,7 +167,7 @@
         const csp = allowScripts
           ? "default-src 'none'; img-src data: blob:; style-src 'unsafe-inline' data: blob:; font-src data: blob:; media-src data: blob:; script-src 'unsafe-inline' 'unsafe-eval';"
           : "default-src 'none'; img-src data: blob:; style-src 'unsafe-inline' data: blob:; font-src data: blob:; media-src data: blob:;";
-        const meta = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
+        const meta = `<meta http-equiv="Content-Security-Policy" content="${csp}"><style>html,body{overflow-y:auto!important;}</style>`;
         if (/<head[^>]*>/i.test(html)) {
           return html.replace(/<head[^>]*>/i, (m) => m + meta);
         }
@@ -244,7 +244,7 @@
 
       async function boot() {
         try {
-          const resp = await fetch("./triathlon_web_bg.wasm?v=869606a9");
+          const resp = await fetch("./triathlon_web_bg.wasm?v=3a30c8c6");
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const total = Number(resp.headers.get("content-length") || 0);
           let bytes;

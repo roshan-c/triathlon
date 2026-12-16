@@ -750,7 +750,7 @@ export function DocumentsView({
         </div>
       </aside>
 
-      <div className="min-w-0 flex-1 overflow-hidden">
+      <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
         {selectedDoc === null ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
             <FileText size={24} className="text-dim" />

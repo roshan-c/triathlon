@@ -524,7 +524,7 @@ export function prepareSandboxedHtml(html: string, allowScripts: boolean): strin
     ? "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' data:; img-src data:; font-src data:; media-src data:;"
     : "default-src 'none'; style-src 'unsafe-inline' data:; img-src data:; font-src data:; media-src data:;";
 
-  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${csp}"><style>html,body{overflow-y:auto!important;}</style>`;
 
   const withoutExistingCsp = html.replaceAll(
     /<meta\b[^>]*http-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy)[^>]*>/giu,
