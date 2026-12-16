@@ -75,6 +75,10 @@ export const IssueComment = Schema.Struct({
 
 export type IssueComment = Schema.Schema.Type<typeof IssueComment>;
 
+export const DocumentFormat = Schema.Literals(["markdown", "html", "mhtml"]);
+
+export type DocumentFormat = Schema.Schema.Type<typeof DocumentFormat>;
+
 export const Document = Schema.Struct({
   id: Schema.String,
   projectId: Schema.String,
@@ -82,6 +86,10 @@ export const Document = Schema.Struct({
   slug: Schema.String,
   title: Schema.String,
   bodyMd: Schema.String,
+  format: DocumentFormat,
+  blobKey: Schema.NullOr(Schema.String),
+  contentType: Schema.NullOr(Schema.String),
+  byteSize: Schema.NullOr(Schema.Number),
   revision: Schema.Number,
   createdAt: Schema.String,
   updatedAt: Schema.String,

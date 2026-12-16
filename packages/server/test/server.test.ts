@@ -82,6 +82,7 @@ const fakeRepo: TriRepoService = {
   deleteIssue: () => unavailableEffect<MutationResult<Issue>>(),
   addComment: () => unavailableEffect<MutationResult<IssueComment>>(),
   listDocuments: () => Effect.succeed([]),
+  listProjectDocumentBlobKeys: () => Effect.succeed([]),
   getDocument: () => unavailableEffect<DocumentWithLinks>(),
   createDocument: () => unavailableEffect<MutationResult<Document>>(),
   updateDocument: () => unavailableEffect<MutationResult<Document>>(),

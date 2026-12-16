@@ -1,5 +1,6 @@
 export interface Env {
   readonly DB: D1Database;
+  readonly DOCS_BUCKET?: R2Bucket;
   readonly SYNC_HUB: DurableObjectNamespace;
   readonly ASSETS?: Fetcher;
   readonly ENVIRONMENT: string;

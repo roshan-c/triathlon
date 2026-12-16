@@ -3,6 +3,7 @@ import { Schema } from "effect";
 import {
   ApiTokenInfo,
   Document,
+  DocumentFormat,
   DocumentLink,
   EntityType,
   Issue,
@@ -84,6 +85,10 @@ export const CreateDocumentInput = Schema.Struct({
   slug: Schema.optionalKey(Schema.String),
   title: Schema.String,
   bodyMd: Schema.optionalKey(Schema.String),
+  format: Schema.optionalKey(DocumentFormat),
+  blobKey: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  contentType: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  byteSize: Schema.optionalKey(Schema.NullOr(Schema.Number)),
 });
 
 export type CreateDocumentInput = Schema.Schema.Type<typeof CreateDocumentInput>;
@@ -93,6 +98,10 @@ export const UpdateDocumentInput = Schema.Struct({
   slug: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(Schema.String),
   bodyMd: Schema.optionalKey(Schema.String),
+  format: Schema.optionalKey(DocumentFormat),
+  blobKey: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  contentType: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  byteSize: Schema.optionalKey(Schema.NullOr(Schema.Number)),
   revision: Schema.optionalKey(Schema.Number),
 });
 

@@ -892,6 +892,7 @@ export const gitHubAppForEnv = (env: Env): GitHubAppService => {
 
     return Effect.gen(function* () {
       const jwt = yield* createAppJwt();
+
       const appMeta = yield* githubJson(GitHubAppMetadataSchema, "/app", {
         method: "GET",
         token: jwt,
@@ -906,6 +907,7 @@ export const gitHubAppForEnv = (env: Env): GitHubAppService => {
 
       for (const installation of installations) {
         const instToken = yield* createInstallationToken(installation.id);
+
         const list = yield* githubJson(
           GitHubInstallationReposSchema,
           "/installation/repositories?per_page=100",
@@ -941,10 +943,14 @@ export const gitHubAppForEnv = (env: Env): GitHubAppService => {
       const token = yield* createInstallationToken(project.githubInstallationId);
       const base = `/repos/${encodeURIComponent(coords.owner)}/${encodeURIComponent(coords.name)}`;
 
-      const pulls = yield* githubJson(GitHubPullListSchema, `${base}/pulls?state=open&per_page=50`, {
-        method: "GET",
-        token,
-      });
+      const pulls = yield* githubJson(
+        GitHubPullListSchema,
+        `${base}/pulls?state=open&per_page=50`,
+        {
+          method: "GET",
+          token,
+        },
+      );
 
       let syncedPrs = 0;
 

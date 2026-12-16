@@ -341,6 +341,82 @@ export function deleteDocument(documentId: string): Promise<void> {
   });
 }
 
+export interface UploadDocumentInput {
+  projectId: string;
+  file: File;
+  title?: string;
+  slug?: string;
+  parentId?: string | null;
+}
+
+export async function uploadDocument(input: UploadDocumentInput): Promise<Document> {
+  const formData = new FormData();
+
+  formData.append("projectId", input.projectId);
+  formData.append("file", input.file);
+
+  if (input.title !== undefined && input.title.trim().length > 0) {
+    formData.append("title", input.title.trim());
+  }
+
+  if (input.slug !== undefined && input.slug.trim().length > 0) {
+    formData.append("slug", input.slug.trim());
+  }
+
+  if (input.parentId !== undefined && input.parentId !== null) {
+    formData.append("parentId", input.parentId);
+  }
+
+  const payload = await requestJson<DocumentPayload>("/api/documents/upload", {
+    method: "POST",
+    body: formData,
+  });
+
+  return unwrapDocument(payload);
+}
+
+export async function getDocumentContent(documentId: string): Promise<string> {
+  const response = await send(`/api/documents/${encodeURIComponent(documentId)}/content`, {
+    headers: { accept: "*/*" },
+  });
+
+  return response.text();
+}
+
+export async function updateDocumentContent(
+  documentId: string,
+  content: string | File,
+): Promise<Document> {
+  if (content instanceof File) {
+    const formData = new FormData();
+    formData.append("file", content);
+
+    const payload = await requestJson<DocumentPayload>(
+      `/api/documents/${encodeURIComponent(documentId)}/content`,
+      {
+        method: "PUT",
+        body: formData,
+      },
+    );
+
+    return unwrapDocument(payload);
+  }
+
+  const payload = await requestJson<DocumentPayload>(
+    `/api/documents/${encodeURIComponent(documentId)}/content`,
+    {
+      method: "PUT",
+      headers: {
+        accept: "application/json",
+        "content-type": "text/html; charset=utf-8",
+      },
+      body: content,
+    },
+  );
+
+  return unwrapDocument(payload);
+}
+
 export function linkDocumentIssue(documentId: string, issueId: string): Promise<void> {
   const input: LinkDocumentIssueInput = { documentId, issueId };
 

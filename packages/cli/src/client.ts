@@ -322,6 +322,115 @@ export class TriClient {
     });
   }
 
+  uploadDocument(input: {
+    readonly projectId: string;
+    readonly filename: string;
+    readonly bytes: Uint8Array;
+    readonly title?: string;
+    readonly slug?: string;
+  }): Effect.Effect<Document, TriApiError> {
+    const path = "/api/documents/upload";
+    const url = `${this.serverUrl}${path}`;
+    const token = this.token;
+
+    return Effect.gen(function* () {
+      const formData = new FormData();
+      const copy = new Uint8Array(input.bytes.byteLength);
+      copy.set(input.bytes);
+      const blob = new Blob([copy]);
+
+      formData.append("projectId", input.projectId);
+      formData.append("file", blob, input.filename);
+
+      if (input.title !== undefined && input.title.trim().length > 0) {
+        formData.append("title", input.title.trim());
+      }
+
+      if (input.slug !== undefined && input.slug.trim().length > 0) {
+        formData.append("slug", input.slug.trim());
+      }
+
+      const response = yield* Effect.tryPromise({
+        try: () =>
+          fetch(url, {
+            method: "POST",
+            headers: {
+              Accept: "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: formData,
+          }),
+        catch: (cause) =>
+          new TriApiError({
+            message: `Request to ${url} failed: ${String(cause)}`,
+            method: "POST",
+            path,
+          }),
+      });
+
+      if (!response.ok) {
+        const errorText = yield* Effect.promise(() => response.text());
+        const detail = summarizeBody(errorText);
+
+        return yield* new TriApiError({
+          message: `POST ${path} failed with HTTP ${response.status}${detail.length > 0 ? `: ${detail}` : ""}`,
+          method: "POST",
+          path,
+          status: response.status,
+        });
+      }
+
+      const text = yield* Effect.promise(() => response.text());
+
+      return yield* decodeResponse(
+        Schema.decodeUnknownEffect(DocumentJsonSchema)(text),
+        "POST",
+        path,
+      );
+    });
+  }
+
+  getDocumentContent(id: string): Effect.Effect<Uint8Array, TriApiError> {
+    const path = `/api/documents/${encodeURIComponent(id)}/content`;
+    const url = `${this.serverUrl}${path}`;
+    const token = this.token;
+
+    return Effect.gen(function* () {
+      const response = yield* Effect.tryPromise({
+        try: () =>
+          fetch(url, {
+            method: "GET",
+            headers: {
+              Accept: "*/*",
+              Authorization: `Bearer ${token}`,
+            },
+          }),
+        catch: (cause) =>
+          new TriApiError({
+            message: `Request to ${url} failed: ${String(cause)}`,
+            method: "GET",
+            path,
+          }),
+      });
+
+      if (!response.ok) {
+        const errorText = yield* Effect.promise(() => response.text());
+        const detail = summarizeBody(errorText);
+
+        return yield* new TriApiError({
+          message: `GET ${path} failed with HTTP ${response.status}${detail.length > 0 ? `: ${detail}` : ""}`,
+          method: "GET",
+          path,
+          status: response.status,
+        });
+      }
+
+      const buffer = yield* Effect.promise(() => response.arrayBuffer());
+
+      return new Uint8Array(buffer);
+    });
+  }
+
   listPrs(projectId?: string, state?: PrState): Effect.Effect<readonly PullRequest[], TriApiError> {
     const path = withQuery("/api/prs", [
       ["projectId", projectId],

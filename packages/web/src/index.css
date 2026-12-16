@@ -3,29 +3,29 @@
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --app-bg: #0b0c0f;
-  --sidebar-bg: #0e0f13;
-  --panel-bg: #121419;
-  --elevated-bg: #171a21;
-  --input-bg: #14161c;
-  --hover-bg: #1a1d25;
-  --active-bg: #20232d;
-  --border-color: #22252e;
-  --border-strong: #323642;
-  --fg: #e9eaee;
-  --fg-muted: #9a9eaa;
-  --fg-dim: #626775;
+  --app-bg: #070709;
+  --sidebar-bg: #0a0a0c;
+  --panel-bg: #0d0d10;
+  --elevated-bg: #131317;
+  --input-bg: #0f0f13;
+  --hover-bg: #17171c;
+  --active-bg: #1d1d24;
+  --border-color: #1e1e24;
+  --border-strong: #2c2c35;
+  --fg: #ededf0;
+  --fg-muted: #8f9099;
+  --fg-dim: #5c5e69;
   --accent: #5e6ad2;
   --accent-hover: #6f7ae0;
   --accent-fg: #ffffff;
-  --accent-soft: rgba(94, 106, 210, 0.16);
+  --accent-soft: rgba(94, 106, 210, 0.14);
   --success: #4cb782;
   --success-soft: rgba(76, 183, 130, 0.14);
   --warning: #e5a44a;
   --warning-soft: rgba(229, 164, 74, 0.14);
   --danger: #e56767;
   --danger-soft: rgba(229, 103, 103, 0.14);
-  --scrim: rgba(0, 0, 0, 0.55);
+  --scrim: rgba(0, 0, 0, 0.68);
 }
 
 :root[data-theme="light"] {

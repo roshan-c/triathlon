@@ -1,6 +1,12 @@
 import { Effect, Schema } from "effect";
 
-import { IssuePriority, IssueStatus, PrState, ValidationError } from "@triathlon/protocol";
+import {
+  DocumentFormat,
+  IssuePriority,
+  IssueStatus,
+  PrState,
+  ValidationError,
+} from "@triathlon/protocol";
 
 import type { UpdateDocumentInput, UpdateIssueInput } from "@triathlon/protocol";
 import type { TriRepoService } from "./repo.ts";
@@ -38,6 +44,7 @@ const McpToolArgsSchema = Schema.Struct({
   revision: Schema.optionalKey(Schema.Number),
   author: Schema.optionalKey(Schema.String),
   slug: Schema.optionalKey(Schema.String),
+  format: Schema.optionalKey(DocumentFormat),
   parentId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   githubSyncEnabled: Schema.optionalKey(Schema.Boolean),
   state: Schema.optionalKey(PrState),
@@ -235,7 +242,12 @@ export const mcpToolDefinitions: McpToolDefinition[] = [
       properties: {
         projectId: { type: "string", description: "Project ID or key" },
         title: { type: "string", description: "Document title" },
-        bodyMd: { type: "string", description: "Document body in Markdown" },
+        bodyMd: { type: "string", description: "Document body in Markdown or inline HTML" },
+        format: {
+          type: "string",
+          description: "Document format (markdown, html, mhtml)",
+          enum: ["markdown", "html", "mhtml"],
+        },
         slug: { type: "string", description: "Document slug" },
         parentId: { type: "string", description: "Parent document ID" },
       },
@@ -250,7 +262,12 @@ export const mcpToolDefinitions: McpToolDefinition[] = [
       properties: {
         id: { type: "string", description: "Document ID" },
         title: { type: "string", description: "Document title" },
-        bodyMd: { type: "string", description: "Document body in Markdown" },
+        bodyMd: { type: "string", description: "Document body in Markdown or inline HTML" },
+        format: {
+          type: "string",
+          description: "Document format (markdown, html, mhtml)",
+          enum: ["markdown", "html", "mhtml"],
+        },
         slug: { type: "string", description: "Document slug" },
         parentId: { type: "string", description: "Parent document ID" },
         revision: { type: "number", description: "Expected revision for conflict detection" },
@@ -412,6 +429,7 @@ const executeTool = (name: string, args: McpToolArgs, repo: TriRepoService, acto
             projectId,
             title,
             bodyMd: args.bodyMd ?? "",
+            format: args.format,
             slug: args.slug,
             parentId: args.parentId,
           },

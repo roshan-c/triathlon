@@ -3,13 +3,16 @@ import {
   ChevronRight,
   FilePlus,
   FileText,
+  Globe,
   Link2,
   Plus,
   Save,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { DragEvent } from "react";
 import type { Document, Issue } from "@triathlon/protocol";
 import { formatRelativeTime } from "../lib/format";
 import {
@@ -20,8 +23,10 @@ import {
   refreshDocument,
   unlinkDocumentIssue,
   updateDocument,
+  uploadDocument,
   useAppState,
 } from "../lib/store";
+import { HtmlDocumentViewer } from "./HtmlDocumentViewer";
 import { Markdown } from "./Markdown";
 
 interface DocumentsViewProps {
@@ -147,8 +152,17 @@ function DocTreeItem({
             active ? "bg-active text-fg" : "text-muted hover:bg-hover hover:text-fg"
           }`}
         >
-          <FileText size={13} className="shrink-0 text-dim" />
-          <span className="truncate">{node.doc.title}</span>
+          {node.doc.format === "markdown" ? (
+            <FileText size={13} className="shrink-0 text-dim" />
+          ) : (
+            <Globe size={13} className="shrink-0 text-accent" />
+          )}
+          <span className="min-w-0 flex-1 truncate">{node.doc.title}</span>
+          {node.doc.format !== "markdown" && (
+            <span className="shrink-0 rounded bg-elevated px-1 py-0.2 font-mono text-[9px] uppercase text-dim">
+              {node.doc.format}
+            </span>
+          )}
         </button>
       </div>
 
@@ -486,7 +500,10 @@ export function DocumentsView({
   const state = useAppState();
   const [collapsedIds, setCollapsedIds] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   const projectDocuments = useMemo(() => {
     return state.documents.filter(
@@ -569,6 +586,63 @@ export function DocumentsView({
     onSelectDocument(created.id);
   }
 
+  async function handleUploadFiles(files: FileList | File[]) {
+    const projectId = activeProjectId ?? state.projects[0]?.id;
+
+    if (projectId === undefined) {
+      setCreateError("Create a project before uploading documents.");
+
+      return;
+    }
+
+    const fileList = Array.from(files);
+
+    if (fileList.length === 0) return;
+
+    setUploading(true);
+    setCreateError(null);
+    let lastUploaded: Document | null = null;
+
+    for (const file of fileList) {
+      const uploaded = await uploadDocument({ projectId, file });
+
+      if (uploaded === null) {
+        setCreateError(getState().error ?? `Failed to upload ${file.name}.`);
+      } else {
+        lastUploaded = uploaded;
+      }
+    }
+
+    setUploading(false);
+
+    if (lastUploaded !== null) {
+      onSelectDocument(lastUploaded.id);
+    }
+  }
+
+  function handleDragOver(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+
+    if (!dragActive) setDragActive(true);
+  }
+
+  function handleDragLeave(event: DragEvent<HTMLDivElement>) {
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) {
+      return;
+    }
+
+    setDragActive(false);
+  }
+
+  function handleDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault();
+    setDragActive(false);
+
+    if (event.dataTransfer.files.length > 0) {
+      void handleUploadFiles(event.dataTransfer.files);
+    }
+  }
+
   function handleLinkIssue(issueId: string) {
     if (selectedDoc === null) return;
 
@@ -590,22 +664,65 @@ export function DocumentsView({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col md:flex-row">
+    <div
+      className="relative flex h-full min-h-0 flex-col md:flex-row"
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {dragActive && (
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center border-2 border-dashed border-accent bg-canvas/85 backdrop-blur-xs">
+          <div className="flex flex-col items-center gap-2 rounded-xl border border-line bg-elevated px-6 py-4 text-center shadow-lg">
+            <Upload size={22} className="text-accent" />
+            <p className="text-xs font-medium text-fg">Drop HTML, MHTML, or Markdown files</p>
+            <p className="text-[11px] text-muted">Saved pages are stored in Cloudflare R2</p>
+          </div>
+        </div>
+      )}
+
+      <input
+        ref={uploadInputRef}
+        type="file"
+        multiple
+        accept=".html,.htm,.mhtml,.mht,.md,.markdown"
+        className="hidden"
+        onChange={(event) => {
+          if (event.target.files !== null && event.target.files.length > 0) {
+            void handleUploadFiles(event.target.files);
+          }
+
+          event.target.value = "";
+        }}
+      />
+
       <aside className="flex max-h-52 w-full shrink-0 flex-col border-b border-line bg-sidebar md:max-h-none md:w-[260px] md:border-b-0 md:border-r">
         <div className="flex h-11 shrink-0 items-center justify-between border-b border-line px-3">
           <span className="flex items-center gap-1.5 text-[12px] font-semibold text-fg">
             <FileText size={14} />
             Documents
           </span>
-          <button
-            type="button"
-            onClick={() => void handleCreateDocument()}
-            disabled={creating}
-            className="btn btn-ghost h-7 px-2 text-[11px]"
-          >
-            <FilePlus size={12} />
-            New Document
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => uploadInputRef.current?.click()}
+              disabled={uploading}
+              className="btn btn-ghost h-7 px-1.5 text-[11px]"
+              title="Upload HTML, MHTML, or Markdown file"
+            >
+              <Upload size={12} />
+              {uploading ? "…" : "Upload"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCreateDocument()}
+              disabled={creating}
+              className="btn btn-ghost h-7 px-1.5 text-[11px]"
+              title="Create new Markdown document"
+            >
+              <FilePlus size={12} />
+              New
+            </button>
+          </div>
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
@@ -637,19 +754,43 @@ export function DocumentsView({
         {selectedDoc === null ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
             <FileText size={24} className="text-dim" />
-            <p className="text-xs text-muted">Select a document or create a new one.</p>
-            <button
-              type="button"
-              onClick={() => void handleCreateDocument()}
-              disabled={creating}
-              className="btn btn-primary"
-            >
-              <Plus size={13} />
-              New Document
-            </button>
+            <p className="text-xs text-muted">
+              Select a document, create a new one, or drop an HTML / MHTML file anywhere here.
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCreateDocument()}
+                disabled={creating}
+                className="btn btn-primary"
+              >
+                <Plus size={13} />
+                New Markdown Doc
+              </button>
+              <button
+                type="button"
+                onClick={() => uploadInputRef.current?.click()}
+                disabled={uploading}
+                className="btn btn-secondary"
+              >
+                <Upload size={13} />
+                {uploading ? "Uploading…" : "Upload HTML / MHTML"}
+              </button>
+            </div>
           </div>
-        ) : (
+        ) : selectedDoc.format === "markdown" ? (
           <DocumentEditor
+            key={selectedDoc.id}
+            document={selectedDoc}
+            linkedIssues={linkedIssues}
+            linkableIssues={linkableIssues}
+            onLinkIssue={handleLinkIssue}
+            onUnlinkIssue={handleUnlinkIssue}
+            onOpenIssue={onOpenIssue}
+            onDeleted={() => onSelectDocument(null)}
+          />
+        ) : (
+          <HtmlDocumentViewer
             key={selectedDoc.id}
             document={selectedDoc}
             linkedIssues={linkedIssues}

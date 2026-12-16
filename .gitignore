@@ -12,3 +12,4 @@ packages/*/dist/
 .cloudflare/
 *.tsbuildinfo
 .DS_Store
+packages/native/target/

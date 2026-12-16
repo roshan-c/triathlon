@@ -23,7 +23,7 @@ import {
   ValidationError,
 } from "@triathlon/protocol";
 
-import type { EntityType, Issue, Project, PullRequest } from "@triathlon/protocol";
+import type { DocumentFormat, EntityType, Issue, Project, PullRequest } from "@triathlon/protocol";
 import type { Env } from "./env.ts";
 
 import {
@@ -112,6 +112,130 @@ const decodeIssueStatus = (value: string): IssueStatus => {
     return Schema.decodeUnknownSync(IssueStatus)(value);
   } catch {
     throw new ValidationError({ message: `Invalid issue status: ${value}`, field: "status" });
+  }
+};
+
+const MAX_DOCUMENT_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+const contentTypeForFormat = (format: DocumentFormat): string => {
+  if (format === "html") return "text/html; charset=utf-8";
+
+  if (format === "mhtml") return "multipart/related";
+
+  return "text/markdown; charset=utf-8";
+};
+
+const extensionForFormat = (format: DocumentFormat): string => {
+  if (format === "html") return "html";
+
+  if (format === "mhtml") return "mhtml";
+
+  return "md";
+};
+
+const detectDocumentFormat = (
+  filename: string,
+  mimeType: string,
+  headText: string,
+): DocumentFormat => {
+  const lowerName = filename.toLowerCase();
+  const lowerMime = mimeType.toLowerCase();
+
+  if (
+    lowerName.endsWith(".mhtml") ||
+    lowerName.endsWith(".mht") ||
+    lowerMime.includes("multipart/related") ||
+    lowerMime.includes("message/rfc822")
+  ) {
+    return "mhtml";
+  }
+
+  if (
+    lowerName.endsWith(".html") ||
+    lowerName.endsWith(".htm") ||
+    lowerMime.includes("text/html")
+  ) {
+    return "html";
+  }
+
+  if (
+    lowerName.endsWith(".md") ||
+    lowerName.endsWith(".markdown") ||
+    lowerMime.includes("text/markdown")
+  ) {
+    return "markdown";
+  }
+
+  if (/content-type:\s*multipart\/related/iu.test(headText)) {
+    return "mhtml";
+  }
+
+  if (/^\s*(?:<!doctype\s+html|<html\b)/iu.test(headText)) {
+    return "html";
+  }
+
+  return "markdown";
+};
+
+const titleFromFilename = (filename: string): string => {
+  const withoutExt = filename.replace(/\.[^./\\]+$/u, "");
+  const cleaned = withoutExt.replaceAll(/[-_]+/gu, " ").trim();
+
+  return cleaned.length > 0 ? cleaned : "Untitled document";
+};
+
+const extractDocumentTitle = (
+  filename: string,
+  format: DocumentFormat,
+  headText: string,
+): string => {
+  if (format === "html") {
+    const titleMatch = /<title[^>]*>([^<]+)<\/title>/iu.exec(headText);
+    const extracted = titleMatch?.[1]?.replaceAll(/\s+/gu, " ").trim();
+
+    if (extracted !== undefined && extracted.length > 0) {
+      return extracted;
+    }
+  } else if (format === "mhtml") {
+    const subjectMatch = /^Subject:\s*(.+)$/imu.exec(headText);
+    const subject = subjectMatch?.[1]?.trim();
+
+    if (subject !== undefined && subject.length > 0 && !subject.startsWith("=?")) {
+      return subject;
+    }
+
+    const titleMatch = /<title[^>]*>([^<]+)<\/title>/iu.exec(headText);
+    const extracted = titleMatch?.[1]?.replaceAll(/\s+/gu, " ").trim();
+
+    if (extracted !== undefined && extracted.length > 0) {
+      return extracted;
+    }
+  }
+
+  return titleFromFilename(filename);
+};
+
+const readFormString = (formData: FormData, key: string): string | undefined => {
+  const entry = formData.get(key);
+
+  if (entry === null || entry instanceof File) {
+    return undefined;
+  }
+
+  const trimmed = entry.trim();
+
+  return trimmed.length > 0 ? trimmed : undefined;
+};
+
+const deleteR2Keys = async (env: Env, keys: ReadonlyArray<string>): Promise<void> => {
+  if (env.DOCS_BUCKET === undefined || keys.length === 0) {
+    return;
+  }
+
+  try {
+    await env.DOCS_BUCKET.delete([...keys]);
+  } catch {
+    // Best-effort cleanup of R2 objects after D1 deletion.
   }
 };
 
@@ -280,10 +404,12 @@ export const createApp = () => {
     const requestUrl = new URL(c.req.url);
     const forwardedHost = c.req.header("x-forwarded-host");
     const forwardedProto = c.req.header("x-forwarded-proto");
+
     const origin =
       forwardedHost !== undefined && forwardedHost.length > 0
         ? `${forwardedProto ?? requestUrl.protocol.replace(":", "")}://${forwardedHost}`
         : requestUrl.origin;
+
     const redirectUri = `${origin}/api/auth/github/callback`;
 
     const params = new URLSearchParams({
@@ -512,8 +638,11 @@ export const createApp = () => {
 
   app.delete("/api/projects/:id", async (c) => {
     const repo = triRepoForDb(c.env.DB);
-    const result = await runEffect(repo.deleteProject(c.req.param("id"), c.get("auth").actor));
+    const projectId = c.req.param("id");
+    const blobKeys = await runEffect(repo.listProjectDocumentBlobKeys(projectId));
+    const result = await runEffect(repo.deleteProject(projectId, c.get("auth").actor));
 
+    await deleteR2Keys(c.env, blobKeys);
     await broadcastMutation(c.env, result, "project", result.value.id, "deleted");
 
     return c.json({ ok: true });
@@ -646,6 +775,253 @@ export const createApp = () => {
     return c.json({ ok: true });
   });
 
+  app.post("/api/documents/upload", async (c) => {
+    const formData = await c.req.formData();
+    const fileEntry = formData.get("file");
+
+    if (!(fileEntry instanceof File)) {
+      throw new ValidationError({ message: "A file upload is required", field: "file" });
+    }
+
+    const projectId = readFormString(formData, "projectId");
+
+    if (projectId === undefined) {
+      throw new ValidationError({ message: "projectId is required", field: "projectId" });
+    }
+
+    if (fileEntry.size > MAX_DOCUMENT_UPLOAD_BYTES) {
+      throw new ValidationError({
+        message: "Document exceeds the 50 MB upload limit",
+        field: "file",
+      });
+    }
+
+    const bytes = new Uint8Array(await fileEntry.arrayBuffer());
+    const headSlice = bytes.subarray(0, Math.min(bytes.length, 16384));
+    const headText = new TextDecoder("utf-8").decode(headSlice);
+    const format = detectDocumentFormat(fileEntry.name, fileEntry.type, headText);
+
+    const title =
+      readFormString(formData, "title") ?? extractDocumentTitle(fileEntry.name, format, headText);
+
+    const slug = readFormString(formData, "slug");
+    const parentId = readFormString(formData, "parentId") ?? null;
+    const repo = triRepoForDb(c.env.DB);
+    const project = await runEffect(repo.getProject(projectId));
+    const contentType = contentTypeForFormat(format);
+
+    if (format === "markdown") {
+      const bodyMd = new TextDecoder("utf-8").decode(bytes);
+
+      const result = await runEffect(
+        repo.createDocument(
+          {
+            projectId: project.id,
+            parentId,
+            slug,
+            title,
+            bodyMd,
+            format: "markdown",
+            blobKey: null,
+            contentType,
+            byteSize: bytes.byteLength,
+          },
+          c.get("auth").actor,
+        ),
+      );
+
+      await broadcastMutation(c.env, result, "document", result.value.id, "created");
+
+      return c.json(result.value, 201);
+    }
+
+    if (c.env.DOCS_BUCKET === undefined) {
+      return c.json(
+        {
+          error: "R2 document storage (DOCS_BUCKET) is not configured",
+          code: "STORAGE_UNAVAILABLE",
+        },
+        503,
+      );
+    }
+
+    const blobKey = `docs/${project.id}/${crypto.randomUUID()}.${extensionForFormat(format)}`;
+
+    await c.env.DOCS_BUCKET.put(blobKey, bytes, {
+      httpMetadata: { contentType },
+    });
+
+    try {
+      const result = await runEffect(
+        repo.createDocument(
+          {
+            projectId: project.id,
+            parentId,
+            slug,
+            title,
+            bodyMd: "",
+            format,
+            blobKey,
+            contentType,
+            byteSize: bytes.byteLength,
+          },
+          c.get("auth").actor,
+        ),
+      );
+
+      await broadcastMutation(c.env, result, "document", result.value.id, "created");
+
+      return c.json(result.value, 201);
+    } catch (error) {
+      await deleteR2Keys(c.env, [blobKey]);
+      throw error;
+    }
+  });
+
+  app.get("/api/documents/:id/content", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+
+    const { document } = await runEffect(
+      repo.getDocument(c.req.param("id"), c.req.query("projectId")),
+    );
+
+    const contentType = document.contentType ?? contentTypeForFormat(document.format);
+    const filename = `${document.slug}.${extensionForFormat(document.format)}`;
+    const disposition = c.req.query("download") === "1" ? "attachment" : "inline";
+    const headers = new Headers();
+
+    headers.set("Content-Type", contentType);
+    headers.set("Content-Disposition", `${disposition}; filename="${filename}"`);
+    headers.set("X-Content-Type-Options", "nosniff");
+    headers.set("Content-Security-Policy", "sandbox");
+    headers.set("Cache-Control", "private, no-cache");
+
+    if (document.blobKey !== null) {
+      if (c.env.DOCS_BUCKET === undefined) {
+        return c.json(
+          {
+            error: "R2 document storage (DOCS_BUCKET) is not configured",
+            code: "STORAGE_UNAVAILABLE",
+          },
+          503,
+        );
+      }
+
+      const object = await c.env.DOCS_BUCKET.get(document.blobKey);
+
+      if (object === null) {
+        return c.json({ error: "Document content blob was not found", code: "NOT_FOUND" }, 404);
+      }
+
+      return new Response(object.body, { status: 200, headers });
+    }
+
+    return new Response(document.bodyMd, { status: 200, headers });
+  });
+
+  app.put("/api/documents/:id/content", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const { document } = await runEffect(repo.getDocument(c.req.param("id")));
+    const requestType = c.req.header("content-type") ?? "";
+    let bytes: Uint8Array;
+    let nextFormat: DocumentFormat = document.format;
+
+    if (requestType.toLowerCase().includes("multipart/form-data")) {
+      const formData = await c.req.formData();
+      const fileEntry = formData.get("file");
+
+      if (!(fileEntry instanceof File)) {
+        throw new ValidationError({ message: "A file upload is required", field: "file" });
+      }
+
+      if (fileEntry.size > MAX_DOCUMENT_UPLOAD_BYTES) {
+        throw new ValidationError({
+          message: "Document exceeds the 50 MB upload limit",
+          field: "file",
+        });
+      }
+
+      bytes = new Uint8Array(await fileEntry.arrayBuffer());
+      const headSlice = bytes.subarray(0, Math.min(bytes.length, 16384));
+      const headText = new TextDecoder("utf-8").decode(headSlice);
+      nextFormat = detectDocumentFormat(fileEntry.name, fileEntry.type, headText);
+    } else {
+      bytes = new Uint8Array(await c.req.arrayBuffer());
+
+      if (bytes.byteLength > MAX_DOCUMENT_UPLOAD_BYTES) {
+        throw new ValidationError({
+          message: "Document exceeds the 50 MB upload limit",
+          field: "body",
+        });
+      }
+    }
+
+    const contentType = contentTypeForFormat(nextFormat);
+
+    if (nextFormat === "markdown") {
+      const bodyMd = new TextDecoder("utf-8").decode(bytes);
+      const oldBlobKey = document.blobKey;
+
+      const result = await runEffect(
+        repo.updateDocument(
+          document.id,
+          {
+            bodyMd,
+            format: "markdown",
+            blobKey: null,
+            contentType,
+            byteSize: bytes.byteLength,
+          },
+          c.get("auth").actor,
+        ),
+      );
+
+      if (oldBlobKey !== null) {
+        await deleteR2Keys(c.env, [oldBlobKey]);
+      }
+
+      await broadcastMutation(c.env, result, "document", result.value.id, "updated");
+
+      return c.json(result.value);
+    }
+
+    if (c.env.DOCS_BUCKET === undefined) {
+      return c.json(
+        {
+          error: "R2 document storage (DOCS_BUCKET) is not configured",
+          code: "STORAGE_UNAVAILABLE",
+        },
+        503,
+      );
+    }
+
+    const blobKey =
+      document.blobKey ??
+      `docs/${document.projectId}/${document.id}.${extensionForFormat(nextFormat)}`;
+
+    await c.env.DOCS_BUCKET.put(blobKey, bytes, {
+      httpMetadata: { contentType },
+    });
+
+    const result = await runEffect(
+      repo.updateDocument(
+        document.id,
+        {
+          bodyMd: "",
+          format: nextFormat,
+          blobKey,
+          contentType,
+          byteSize: bytes.byteLength,
+        },
+        c.get("auth").actor,
+      ),
+    );
+
+    await broadcastMutation(c.env, result, "document", result.value.id, "updated");
+
+    return c.json(result.value);
+  });
+
   app.get("/api/documents/:id", async (c) => {
     const repo = triRepoForDb(c.env.DB);
     const result = await runEffect(repo.getDocument(c.req.param("id"), c.req.query("projectId")));
@@ -669,6 +1045,10 @@ export const createApp = () => {
   app.delete("/api/documents/:id", async (c) => {
     const repo = triRepoForDb(c.env.DB);
     const result = await runEffect(repo.deleteDocument(c.req.param("id"), c.get("auth").actor));
+
+    if (result.value.blobKey !== null) {
+      await deleteR2Keys(c.env, [result.value.blobKey]);
+    }
 
     await broadcastMutation(c.env, result, "document", result.value.id, "deleted");
 

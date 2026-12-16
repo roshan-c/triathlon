@@ -3,6 +3,7 @@ import { Context, Effect, Schema } from "effect";
 import {
   CiStatus,
   ConflictError,
+  DocumentFormat,
   IssuePriority,
   IssueStatus,
   NotFoundError,
@@ -119,6 +120,7 @@ export interface TriRepoService {
   ): Effect.Effect<MutationResult<IssueComment>, RepoError>;
 
   listDocuments(filter: DocumentFilter): Effect.Effect<Document[], RepoError>;
+  listProjectDocumentBlobKeys(projectId: string): Effect.Effect<string[], RepoError>;
   getDocument(idOrSlug: string, projectId?: string): Effect.Effect<DocumentWithLinks, RepoError>;
   createDocument(
     input: CreateDocumentInput,
@@ -232,6 +234,10 @@ interface DocumentRow {
   readonly slug: string;
   readonly title: string;
   readonly body_md: string;
+  readonly format: string;
+  readonly blob_key: string | null;
+  readonly content_type: string | null;
+  readonly byte_size: number | null;
   readonly revision: number;
   readonly created_at: string;
   readonly updated_at: string;
@@ -377,6 +383,14 @@ const commentFromRow = (row: IssueCommentRow): IssueComment => ({
   updatedAt: row.updated_at,
 });
 
+const parseDocumentFormat = (value: string): DocumentFormat => {
+  try {
+    return Schema.decodeUnknownSync(DocumentFormat)(value);
+  } catch {
+    return "markdown";
+  }
+};
+
 const documentFromRow = (row: DocumentRow): Document => ({
   id: row.id,
   projectId: row.project_id,
@@ -384,6 +398,10 @@ const documentFromRow = (row: DocumentRow): Document => ({
   slug: row.slug,
   title: row.title,
   bodyMd: row.body_md,
+  format: parseDocumentFormat(row.format),
+  blobKey: row.blob_key,
+  contentType: row.content_type,
+  byteSize: row.byte_size,
   revision: row.revision,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
@@ -1304,6 +1322,10 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
         slug,
         title,
         bodyMd: input.bodyMd ?? "",
+        format: input.format ?? "markdown",
+        blobKey: input.blobKey ?? null,
+        contentType: input.contentType ?? null,
+        byteSize: input.byteSize ?? null,
         revision: 1,
         createdAt: now,
         updatedAt: now,
@@ -1311,7 +1333,7 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
 
       const statement = db
         .prepare(
-          "INSERT INTO documents (id, project_id, parent_id, slug, title, body_md, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "INSERT INTO documents (id, project_id, parent_id, slug, title, body_md, format, blob_key, content_type, byte_size, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(
           document.id,
@@ -1320,6 +1342,10 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
           document.slug,
           document.title,
           document.bodyMd,
+          document.format,
+          document.blobKey,
+          document.contentType,
+          document.byteSize,
           document.revision,
           document.createdAt,
           document.updatedAt,
@@ -1405,19 +1431,27 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
         slug: nextSlug,
         title,
         bodyMd: input.bodyMd === undefined ? current.bodyMd : input.bodyMd,
+        format: input.format === undefined ? current.format : input.format,
+        blobKey: input.blobKey === undefined ? current.blobKey : input.blobKey,
+        contentType: input.contentType === undefined ? current.contentType : input.contentType,
+        byteSize: input.byteSize === undefined ? current.byteSize : input.byteSize,
         revision: current.revision + 1,
         updatedAt: now,
       };
 
       const statement = db
         .prepare(
-          "UPDATE documents SET parent_id = ?, slug = ?, title = ?, body_md = ?, revision = ?, updated_at = ? WHERE id = ?",
+          "UPDATE documents SET parent_id = ?, slug = ?, title = ?, body_md = ?, format = ?, blob_key = ?, content_type = ?, byte_size = ?, revision = ?, updated_at = ? WHERE id = ?",
         )
         .bind(
           next.parentId,
           next.slug,
           next.title,
           next.bodyMd,
+          next.format,
+          next.blobKey,
+          next.contentType,
+          next.byteSize,
           next.revision,
           next.updatedAt,
           next.id,
@@ -1434,6 +1468,31 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
       });
 
       return { value: next, seq, projectId: next.projectId };
+    });
+
+  const listProjectDocumentBlobKeys = (projectId: string): Effect.Effect<string[], RepoError> =>
+    Effect.gen(function* () {
+      const resolved = yield* resolveProjectId(projectId);
+
+      if (resolved === undefined) {
+        return [];
+      }
+
+      const rows = yield* queryAll<{ readonly blob_key: string | null }>(
+        db
+          .prepare("SELECT blob_key FROM documents WHERE project_id = ? AND blob_key IS NOT NULL")
+          .bind(resolved),
+      );
+
+      const keys: string[] = [];
+
+      for (const row of rows) {
+        if (row.blob_key !== null && row.blob_key.length > 0) {
+          keys.push(row.blob_key);
+        }
+      }
+
+      return keys;
     });
 
   const deleteDocument = (
@@ -2376,6 +2435,10 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
           slug: item.slug,
           title: item.title,
           bodyMd: item.bodyMd,
+          format: "markdown",
+          blobKey: null,
+          contentType: null,
+          byteSize: null,
           revision: 1,
           createdAt: now,
           updatedAt: now,
@@ -2383,7 +2446,7 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
 
         const statement = db
           .prepare(
-            "INSERT INTO documents (id, project_id, parent_id, slug, title, body_md, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO documents (id, project_id, parent_id, slug, title, body_md, format, blob_key, content_type, byte_size, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
           )
           .bind(
             created.id,
@@ -2392,6 +2455,10 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
             created.slug,
             created.title,
             created.bodyMd,
+            created.format,
+            created.blobKey,
+            created.contentType,
+            created.byteSize,
             created.revision,
             created.createdAt,
             created.updatedAt,
@@ -2534,6 +2601,7 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
     deleteIssue,
     addComment,
     listDocuments,
+    listProjectDocumentBlobKeys,
     getDocument,
     createDocument,
     updateDocument,

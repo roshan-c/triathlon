@@ -1,0 +1,18 @@
+[package]
+name = "triathlon-ios"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "triathlon_ios"
+crate-type = ["staticlib", "rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "triathlon-ios"
+path = "src/main.rs"
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true
+triathlon-core.workspace = true

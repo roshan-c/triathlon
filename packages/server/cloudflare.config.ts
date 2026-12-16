@@ -30,6 +30,9 @@ export default defineConfig(({ mode }) => {
             process.env.CLOUDFLARE_D1_DATABASE_ID ??
             "11111111-1111-4111-8111-111111111111",
         }),
+        DOCS_BUCKET: bindings.r2({
+          name: isProd ? "triathlon-docs" : "triathlon-docs-dev",
+        }),
         SYNC_HUB: bindings.durableObject({
           worker: workerName,
           exportName: "SyncHub",

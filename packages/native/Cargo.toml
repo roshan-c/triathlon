@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/triathlon-core", "apps/desktop", "apps/ios"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "07d6904fa047e37b2ff37ddfc19da747d8a3f334" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "07d6904fa047e37b2ff37ddfc19da747d8a3f334", default-features = false, features = [
+  "syntax",
+  "markdown",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+tungstenite = { version = "0.26", default-features = false, features = [
+  "handshake",
+  "rustls-tls-webpki-roots",
+] }
+triathlon-core = { path = "crates/triathlon-core" }

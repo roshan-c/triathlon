@@ -1,11 +1,11 @@
 {
   "name": "@triathlon/cli",
   "version": "4.0.0",
-  "type": "module",
   "private": true,
   "bin": {
     "tri": "./dist/index.js"
   },
+  "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json"

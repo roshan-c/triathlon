@@ -1,0 +1,13 @@
+[package]
+name = "triathlon-desktop"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "Triathlon"
+path = "src/main.rs"
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true
+triathlon-core.workspace = true

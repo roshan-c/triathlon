@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { Effect, Option, Schema } from "effect";
@@ -49,6 +50,8 @@ const VALUE_FLAGS = new Set([
   "--status",
   "--state",
   "--format",
+  "--title",
+  "--slug",
 ]);
 
 const BOOLEAN_FLAGS = new Set(["--json", "--help", "-h", "--force", "--gh-sync"]);
@@ -70,6 +73,7 @@ Usage:
   tri docs ls
   tri docs show <slug>
   tri docs new "<title>"
+  tri docs upload <file> [--title "<title>"] [--slug <slug>] [--project <key>]
   tri prs [--state open]
   tri metrics [--format table|json|csv|md]
   tri mcp
@@ -664,7 +668,12 @@ function runCommentCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<voi
 
 function runDocsCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, CliError> {
   return Effect.gen(function* () {
-    const subcommand = yield* requirePositional(tokens, 1, "docs subcommand (ls, show, new)");
+    const subcommand = yield* requirePositional(
+      tokens,
+      1,
+      "docs subcommand (ls, show, new, upload)",
+    );
+
     const client = yield* loadTriClient(cwd);
 
     if (subcommand === "ls") {
@@ -677,10 +686,10 @@ function runDocsCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, 
         return;
       }
 
-      const lines = ["SLUG\tREVISION\tTITLE"];
+      const lines = ["SLUG\tFORMAT\tREVISION\tTITLE"];
 
       for (const document of documents) {
-        lines.push(`${document.slug}\t${document.revision}\t${document.title}`);
+        lines.push(`${document.slug}\t${document.format}\t${document.revision}\t${document.title}`);
       }
 
       printOutput(lines.join("\n"));
@@ -724,8 +733,53 @@ function runDocsCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, 
       return;
     }
 
+    if (subcommand === "upload") {
+      const filePath = yield* requirePositional(tokens, 2, "file path");
+      const projectRef = getOptionValue(tokens, ["--project"]);
+
+      const projectId =
+        projectRef !== undefined
+          ? yield* resolveProjectId(client, cwd, projectRef)
+          : (yield* requireProjectConfig(cwd)).projectId;
+
+      if (projectId === undefined) {
+        return yield* new CliUsageError({
+          message: "No project configured. Run `tri init` or pass `--project <key>`.",
+        });
+      }
+
+      const bytes = yield* Effect.try({
+        try: () => new Uint8Array(readFileSync(filePath)),
+        catch: (cause) =>
+          new MirrorError({
+            message: `Cannot read file "${filePath}": ${String(cause)}`,
+          }),
+      });
+
+      const title = getOptionValue(tokens, ["--title"]);
+      const slug = getOptionValue(tokens, ["--slug"]);
+
+      const document = yield* client.uploadDocument({
+        projectId,
+        filename: basename(filePath),
+        bytes,
+        title,
+        slug,
+      });
+
+      if (tokens.json) {
+        printJson(document);
+
+        return;
+      }
+
+      printOutput(`Uploaded ${document.format} document ${document.slug} (${document.id})`);
+
+      return;
+    }
+
     return yield* new CliUsageError({
-      message: `Unknown docs subcommand: ${subcommand}. Expected ls, show, or new.`,
+      message: `Unknown docs subcommand: ${subcommand}. Expected ls, show, new, or upload.`,
     });
   });
 }

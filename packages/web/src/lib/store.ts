@@ -583,6 +583,10 @@ export async function updateDocument(
     slug: patch.slug ?? current.slug,
     title: patch.title ?? current.title,
     bodyMd: patch.bodyMd ?? current.bodyMd,
+    format: patch.format ?? current.format,
+    blobKey: patch.blobKey !== undefined ? patch.blobKey : current.blobKey,
+    contentType: patch.contentType !== undefined ? patch.contentType : current.contentType,
+    byteSize: patch.byteSize !== undefined ? patch.byteSize : current.byteSize,
     revision: current.revision,
     createdAt: current.createdAt,
     updatedAt: new Date().toISOString(),
@@ -616,6 +620,46 @@ export async function updateDocument(
       ),
       error: message,
     }));
+
+    return null;
+  }
+}
+
+export async function uploadDocument(input: api.UploadDocumentInput): Promise<Document | null> {
+  try {
+    const document = await api.uploadDocument(input);
+
+    update((previous) => ({ ...previous, documents: [...previous.documents, document] }));
+    scheduleSync();
+
+    return document;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    update((previous) => ({ ...previous, error: message }));
+
+    return null;
+  }
+}
+
+export async function replaceDocumentContent(
+  documentId: string,
+  content: string | File,
+): Promise<Document | null> {
+  try {
+    const updated = await api.updateDocumentContent(documentId, content);
+
+    update((previous) => ({
+      ...previous,
+      documents: previous.documents.map((document) =>
+        document.id === documentId ? updated : document,
+      ),
+    }));
+    scheduleSync();
+
+    return updated;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    update((previous) => ({ ...previous, error: message }));
 
     return null;
   }

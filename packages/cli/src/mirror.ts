@@ -433,6 +433,10 @@ export function applySyncResponse(
       continue;
     }
 
+    if (document.format !== "markdown") {
+      continue;
+    }
+
     writeDocumentFile(cwd, toLocalDocument(document));
     documentsWritten += 1;
   }
@@ -617,7 +621,32 @@ export function pullProject(
     const client = yield* loadTriClient(cwd);
     const response = yield* client.sync(config.lastSeq, config.projectId);
 
-    return yield* tryMirror("Apply pull response", () => applySyncResponse(cwd, config, response));
+    const baseResult = yield* tryMirror("Apply pull response", () =>
+      applySyncResponse(cwd, config, response),
+    );
+
+    let binaryWritten = 0;
+
+    for (const document of response.documents) {
+      if (document.projectId !== config.projectId || document.format === "markdown") {
+        continue;
+      }
+
+      const bytes = yield* client.getDocumentContent(document.id);
+      const ext = document.format === "mhtml" ? "mhtml" : "html";
+      const targetPath = join(docsDirPath(cwd), `${document.slug}.${ext}`);
+
+      yield* tryMirror(`Write ${document.slug}.${ext}`, () => {
+        mkdirSync(dirname(targetPath), { recursive: true });
+        writeFileSync(targetPath, bytes);
+      });
+      binaryWritten += 1;
+    }
+
+    return {
+      ...baseResult,
+      documentsWritten: baseResult.documentsWritten + binaryWritten,
+    };
   });
 }
 

@@ -1,0 +1,12 @@
+[package]
+name = "triathlon-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+tungstenite.workspace = true

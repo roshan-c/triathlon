@@ -2,6 +2,7 @@ import { CircleAlert, CircleDot, FileText, GitPullRequest, Plus, Settings, X } f
 import { useCallback, useEffect, useState } from "react";
 import type { Issue } from "@triathlon/protocol";
 import { AuthGate } from "./components/AuthGate";
+import { CommandPalette } from "./components/CommandPalette";
 import { DocumentsView } from "./components/DocumentsView";
 import { IssuesView } from "./components/IssuesView";
 import { NewIssueModal } from "./components/NewIssueModal";
@@ -24,6 +25,7 @@ function Workspace() {
   const [selectedPrId, setSelectedPrId] = useState<string | null>(null);
   const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(null);
   const [newIssueOpen, setNewIssueOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(() => readStoredTheme());
 
   useEffect(() => {
@@ -95,7 +97,7 @@ function Workspace() {
     function onKeyDown(event: KeyboardEvent) {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        document.getElementById("global-search")?.focus();
+        setPaletteOpen((open) => !open);
 
         return;
       }
@@ -104,14 +106,14 @@ function Workspace() {
 
       if (isEditableEventTarget(event.target)) return;
 
-      if (event.key === "c" && !newIssueOpen) {
+      if (event.key === "c" && !newIssueOpen && !paletteOpen) {
         event.preventDefault();
         openNewIssue();
 
         return;
       }
 
-      if (event.key === "/") {
+      if (event.key === "/" && !paletteOpen) {
         event.preventDefault();
         document.getElementById("global-search")?.focus();
       }
@@ -120,7 +122,7 @@ function Workspace() {
     window.addEventListener("keydown", onKeyDown);
 
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [newIssueOpen, openNewIssue]);
+  }, [newIssueOpen, paletteOpen, openNewIssue]);
 
   return (
     <div className="flex h-full min-h-0 bg-app text-fg">
@@ -228,7 +230,7 @@ function Workspace() {
               onOpenPr={openPr}
               onOpenDocument={openDocument}
               onNewIssue={openNewIssue}
-              keyboardEnabled={!newIssueOpen}
+              keyboardEnabled={!newIssueOpen && !paletteOpen}
             />
           )}
 
@@ -260,6 +262,22 @@ function Workspace() {
           defaultProjectId={activeProjectId}
           onClose={() => setNewIssueOpen(false)}
           onCreated={handleIssueCreated}
+        />
+      )}
+
+      {paletteOpen && (
+        <CommandPalette
+          issues={state.issues}
+          documents={state.documents}
+          pullRequests={state.pullRequests}
+          theme={theme}
+          onClose={() => setPaletteOpen(false)}
+          onNewIssue={openNewIssue}
+          onSwitchView={handleViewChange}
+          onOpenIssue={openIssue}
+          onOpenDocument={openDocument}
+          onOpenPr={openPr}
+          onToggleTheme={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
         />
       )}
     </div>

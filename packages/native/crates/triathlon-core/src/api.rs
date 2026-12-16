@@ -1,0 +1,315 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::models::{
+    CreateCommentInput, CreateIssueInput, Document, Issue, IssueComment, IssueDetailResponse,
+    MergePrInput, PrDetailResponse, PrInlineCommentInput, SubmitPrReviewInput, SyncResponse,
+    UpdateDocumentInput, UpdateIssueInput, UserConfig,
+};
+
+fn data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "ios")]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join("Documents"))
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+        Some(PathBuf::from(home).join(".triathlon"))
+    }
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    let dir = data_dir()?;
+    #[cfg(target_os = "ios")]
+    {
+        Some(dir.join("triathlon-config.json"))
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        Some(dir.join("config.json"))
+    }
+}
+
+pub fn cache_path() -> Option<PathBuf> {
+    let dir = data_dir()?;
+    #[cfg(target_os = "ios")]
+    {
+        Some(dir.join("triathlon-cache.json"))
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        Some(dir.join("cache.json"))
+    }
+}
+
+pub fn load_config() -> UserConfig {
+    let Some(path) = config_path() else {
+        return default_config();
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return default_config();
+    };
+    serde_json::from_str::<UserConfig>(&raw).unwrap_or_else(|_| default_config())
+}
+
+pub fn save_config(cfg: &UserConfig) -> Result<(), String> {
+    let path = config_path().ok_or_else(|| "Home directory is not set".to_owned())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(cfg).map_err(|e| format!("Serialize error: {e}"))?;
+    fs::write(path, format!("{body}\n")).map_err(|e| format!("Failed to write config: {e}"))
+}
+
+pub fn load_cache() -> Option<SyncResponse> {
+    let path = cache_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<SyncResponse>(&raw).ok()
+}
+
+pub fn save_cache(sync: &SyncResponse) {
+    let Some(path) = cache_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(body) = serde_json::to_string(sync) {
+        let _ = fs::write(path, body);
+    }
+}
+
+fn default_config() -> UserConfig {
+    UserConfig {
+        server_url: "https://tri.gart.cloud".to_owned(),
+        token: String::new(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ApiClient {
+    base_url: String,
+    token: String,
+}
+
+impl ApiClient {
+    pub fn new(server_url: &str, token: &str) -> Self {
+        Self {
+            base_url: server_url.trim().trim_end_matches('/').to_owned(),
+            token: token.trim().to_owned(),
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    fn agent(&self) -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(25)))
+            .http_status_as_error(false)
+            .build()
+            .into()
+    }
+
+    fn auth_header(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        let mut resp = self
+            .agent()
+            .get(&self.url(path))
+            .header("Accept", "application/json")
+            .header("Authorization", &self.auth_header())
+            .call()
+            .map_err(|e| format!("Request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("Read failed: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}: {}", summarize(&text)));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))
+    }
+
+    fn send_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        let payload = serde_json::to_string(body).map_err(|e| format!("JSON encode error: {e}"))?;
+        let agent = self.agent();
+        let url = self.url(path);
+        let mut resp = match method {
+            "POST" => agent
+                .post(&url)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .header("Authorization", &self.auth_header())
+                .send(&payload),
+            "PATCH" => agent
+                .patch(&url)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .header("Authorization", &self.auth_header())
+                .send(&payload),
+            _ => return Err(format!("Unsupported method {method}")),
+        }
+        .map_err(|e| format!("Request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("Read failed: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}: {}", summarize(&text)));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))
+    }
+
+    pub fn sync(&self) -> Result<SyncResponse, String> {
+        let resp: SyncResponse = self.get_json("/api/sync?since=0")?;
+        save_cache(&resp);
+        Ok(resp)
+    }
+
+    pub fn get_issue(&self, id: &str) -> Result<IssueDetailResponse, String> {
+        self.get_json(&format!("/api/issues/{id}"))
+    }
+
+    pub fn create_issue(&self, input: &CreateIssueInput) -> Result<Issue, String> {
+        self.send_json("POST", "/api/issues", input)
+    }
+
+    pub fn update_issue(&self, id: &str, input: &UpdateIssueInput) -> Result<Issue, String> {
+        self.send_json("PATCH", &format!("/api/issues/{id}"), input)
+    }
+
+    pub fn add_comment(&self, issue_id: &str, body_md: &str) -> Result<IssueComment, String> {
+        let input = CreateCommentInput {
+            body_md: body_md.to_owned(),
+        };
+        self.send_json("POST", &format!("/api/issues/{issue_id}/comments"), &input)
+    }
+
+    pub fn update_document(&self, id: &str, input: &UpdateDocumentInput) -> Result<Document, String> {
+        self.send_json("PATCH", &format!("/api/documents/{id}"), input)
+    }
+
+    pub fn upload_document(&self, project_id: &str, path: &Path) -> Result<Document, String> {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("document.html");
+        let file_bytes = fs::read(path).map_err(|e| format!("Cannot read {filename}: {e}"))?;
+        let boundary = "----TriathlonNativeBoundary7MA4YWxkTrZu0gW";
+        let mut body = Vec::with_capacity(file_bytes.len() + 512);
+
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"projectId\"\r\n\r\n{project_id}\r\n"
+            )
+            .as_bytes(),
+        );
+        let safe_name = filename.replace('"', "_");
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(&file_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let mut resp = self
+            .agent()
+            .post(&self.url("/api/documents/upload"))
+            .header("Accept", "application/json")
+            .header("Authorization", &self.auth_header())
+            .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+            .send(&body[..])
+            .map_err(|e| format!("Upload failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("Read failed: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}: {}", summarize(&text)));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))
+    }
+
+    pub fn get_pr(&self, id: &str) -> Result<PrDetailResponse, String> {
+        self.get_json(&format!("/api/prs/{id}"))
+    }
+
+    pub fn submit_pr_review(
+        &self,
+        id: &str,
+        event: &str,
+        body: &str,
+        comments: Vec<PrInlineCommentInput>,
+    ) -> Result<(), String> {
+        let input = SubmitPrReviewInput {
+            event: event.to_owned(),
+            body: body.to_owned(),
+            comments,
+        };
+        let _: serde_json::Value =
+            self.send_json("POST", &format!("/api/prs/{id}/reviews"), &input)?;
+        Ok(())
+    }
+
+    pub fn merge_pr(&self, id: &str, method: &str) -> Result<(), String> {
+        let input = MergePrInput {
+            method: method.to_owned(),
+        };
+        let _: serde_json::Value =
+            self.send_json("POST", &format!("/api/prs/{id}/merge"), &input)?;
+        Ok(())
+    }
+
+    pub fn rerun_pr_checks(&self, id: &str) -> Result<(), String> {
+        let mut resp = self
+            .agent()
+            .post(&self.url(&format!("/api/prs/{id}/rerun-checks")))
+            .header("Accept", "application/json")
+            .header("Authorization", &self.auth_header())
+            .send("")
+            .map_err(|e| format!("Request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(format!("HTTP {status}: {}", summarize(&text)));
+        }
+        Ok(())
+    }
+}
+
+fn summarize(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() > 160 {
+        format!("{}…", &trimmed[..160])
+    } else {
+        trimmed.to_owned()
+    }
+}

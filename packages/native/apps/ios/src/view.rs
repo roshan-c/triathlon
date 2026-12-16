@@ -1,0 +1,878 @@
+#![forbid(unsafe_code)]
+
+use rune::{Color, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
+use rune_kit::diff::{DiffView, FoldRow};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, Markdown, SegmentedControl, TextArea, TextInput,
+};
+use triathlon_core::models::{
+    Document, Issue, PRIORITIES, PullRequest, STATUSES, format_bytes, priority_label, status_label,
+};
+use triathlon_core::state::{AppState, DocMode, View};
+use triathlon_core::theme::{
+    self, ICON_BACK, ICON_CHECK, ICON_DOCS, ICON_EXTERNAL, ICON_GLOBE, ICON_ISSUES, ICON_PLUS,
+    ICON_PRS, ICON_REFRESH, ICON_SETTINGS,
+};
+
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let k = theme::kit(cx.system_dark());
+    let [top, right, bottom, left] = cx.safe_area();
+    let kb = cx.keyboard_inset();
+
+    let header = top_bar(s, &k, top, left, right);
+    let body = match s.view {
+        View::Issues => issues_tab(s, &k),
+        View::Documents => documents_tab(s, &k),
+        View::Prs => prs_tab(s, &k),
+        View::Settings => settings_tab(s, &k),
+    };
+
+    let mut page = col().w_full().h_full().fill(k.c.bg_base).child(header);
+    if let Some(banner) = error_banner(s, &k) {
+        page = page.child(banner);
+    }
+    page = page.child(col().w_full().grow(1.0).shrink().child(body));
+
+    if kb > 0.0 {
+        page = page.child(el().w_full().h(kb));
+    } else {
+        page = page.child(bottom_tab_bar(s, &k, bottom, left, right));
+    }
+
+    if s.new_issue_open {
+        let sheet = new_issue_sheet(s, &k, top, bottom.max(kb));
+        el().w_full().h_full().child(page).child(sheet)
+    } else {
+        page
+    }
+}
+
+fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
+    let heading_style = TextStyle::new(17.0, 600.0).lh(22.0);
+    let is_detail = (s.view == View::Issues && s.selected_issue_id.is_some())
+        || (s.view == View::Documents && s.selected_doc_id.is_some())
+        || (s.view == View::Prs && s.selected_pr_id.is_some());
+
+    let title = match s.view {
+        View::Issues => s
+            .selected_issue_id
+            .as_ref()
+            .and_then(|id| s.issues.iter().find(|i| &i.id == id))
+            .map(|i| i.identifier.clone())
+            .unwrap_or_else(|| "Issues".to_owned()),
+        View::Documents => s
+            .selected_doc_id
+            .as_ref()
+            .and_then(|id| s.documents.iter().find(|d| &d.id == id))
+            .map(|d| d.title.clone())
+            .unwrap_or_else(|| "Documents".to_owned()),
+        View::Prs => s
+            .selected_pr_id
+            .as_ref()
+            .and_then(|id| s.pull_requests.iter().find(|p| &p.id == id))
+            .map(|p| format!("#{}", p.github_number))
+            .unwrap_or_else(|| "PRs".to_owned()),
+        View::Settings => "Settings".to_owned(),
+    };
+
+    let mut bar = row()
+        .w_full()
+        .pt(top + 6.0)
+        .pb(8.0)
+        .pl(left + 14.0)
+        .pr(right + 14.0)
+        .gap(8.0)
+        .items_center()
+        .fill(k.c.bg_base)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak);
+
+    if is_detail {
+        bar = bar.child(
+            el().key("nav-back")
+                .h(44.0)
+                .px(4.0)
+                .items_center()
+                .on_press(|s: &mut AppState| match s.view {
+                    View::Issues => s.selected_issue_id = None,
+                    View::Documents => s.selected_doc_id = None,
+                    View::Prs => s.selected_pr_id = None,
+                    View::Settings => {}
+                })
+                .child(
+                    row()
+                        .gap(4.0)
+                        .items_center()
+                        .child(icon(&ICON_BACK, 16.0).color(k.c.text_base))
+                        .child(text("Back").font(k.ty.ui).color(k.c.text_muted)),
+                ),
+        );
+    }
+
+    bar = bar
+        .child(text(title).font(heading_style).color(k.c.text_base).grow(1.0))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(if s.ws_connected {
+            theme::status_color("done")
+        } else {
+            k.c.border_strong
+        }));
+
+    if !is_detail && s.view != View::Settings && !s.projects.is_empty() {
+        bar = bar.child(
+            el().key("nav-project")
+                .h(32.0)
+                .px(10.0)
+                .radius(999.0)
+                .center()
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_weak)
+                .on_press(|s: &mut AppState| s.cycle_project())
+                .child(
+                    text(s.active_project_label())
+                        .font(k.ty.small_medium.mono())
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+
+    if s.view == View::Issues && s.selected_issue_id.is_none() {
+        bar = bar.child(
+            el().key("nav-new-issue")
+                .size(36.0, 36.0)
+                .radius(8.0)
+                .center()
+                .fill(k.c.layer_01)
+                .on_press(|s: &mut AppState| s.open_new_issue())
+                .child(icon(&ICON_PLUS, 16.0).color(k.c.text_base)),
+        );
+    }
+
+    if s.view == View::Prs && s.selected_pr_id.is_some() {
+        bar = bar
+            .child(
+                Button::new("Approve")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .icon(&ICON_CHECK)
+                    .on_press(|s: &mut AppState| s.submit_pr_verdict("APPROVE"))
+                    .build(k)
+                    .key("nav-pr-approve"),
+            )
+            .child(
+                Button::new("Squash")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.merge_selected_pr("squash"))
+                    .build(k)
+                    .key("nav-pr-merge"),
+            );
+    }
+
+    if s.view == View::Documents
+        && let Some(doc) = s
+            .selected_doc_id
+            .as_ref()
+            .and_then(|id| s.documents.iter().find(|d| &d.id == id))
+        && doc.format == "markdown"
+    {
+        let is_edit = s.doc_mode == DocMode::Edit;
+        bar = bar.child(
+            SegmentedControl::new(&["Read", "Edit"], Some(is_edit as usize))
+                .width(Some(112.0))
+                .on_pick(|s: &mut AppState, i, _| {
+                    s.doc_mode = if i == 1 { DocMode::Edit } else { DocMode::Preview };
+                })
+                .build(k),
+        );
+        if is_edit {
+            bar = bar.child(
+                Button::new("Save")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.save_document())
+                    .build(k)
+                    .key("nav-doc-save"),
+            );
+        }
+    }
+
+    if !is_detail && s.view != View::Settings {
+        bar = bar.child(
+            el().key("nav-refresh")
+                .size(36.0, 36.0)
+                .radius(8.0)
+                .center()
+                .on_press(|s: &mut AppState| s.start_sync())
+                .child(icon(&ICON_REFRESH, 16.0).color(if s.syncing {
+                    k.c.text_faint
+                } else {
+                    k.c.text_muted
+                })),
+        );
+    }
+
+    bar
+}
+
+fn bottom_tab_bar(s: &AppState, k: &Kit, bottom: f32, left: f32, right: f32) -> El {
+    row()
+        .w_full()
+        .pt(6.0)
+        .pb(bottom.max(8.0))
+        .pl(left + 8.0)
+        .pr(right + 8.0)
+        .fill(k.c.bg_base)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+        .child(tab_item("tab-issues", "Issues", &ICON_ISSUES, s.view == View::Issues, View::Issues, k))
+        .child(tab_item("tab-docs", "Docs", &ICON_DOCS, s.view == View::Documents, View::Documents, k))
+        .child(tab_item("tab-prs", "PRs", &ICON_PRS, s.view == View::Prs, View::Prs, k))
+        .child(tab_item(
+            "tab-settings",
+            "Settings",
+            &ICON_SETTINGS,
+            s.view == View::Settings,
+            View::Settings,
+            k,
+        ))
+}
+
+fn tab_item(
+    key: &'static str,
+    label: &'static str,
+    sym: &'static Icon,
+    active: bool,
+    target: View,
+    k: &Kit,
+) -> El {
+    let tint = if active { k.c.text_base } else { k.c.text_faint };
+    col()
+        .key(key)
+        .grow(1.0)
+        .h(48.0)
+        .center()
+        .gap(3.0)
+        .on_press(move |s: &mut AppState| s.view = target)
+        .child(icon(sym, 17.0).color(tint))
+        .child(text(label).font(k.ty.small).color(tint))
+}
+
+fn error_banner(s: &AppState, k: &Kit) -> Option<El> {
+    let err = s.error.as_ref()?;
+    Some(
+        row()
+            .w_full()
+            .px(14.0)
+            .py(8.0)
+            .items_center()
+            .justify_between()
+            .fill(Color::srgba_u8(230, 64, 64, 36))
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+            .child(text(err.clone()).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0))
+            .child(
+                Button::new("Dismiss")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.error = None)
+                    .build(k),
+            ),
+    )
+}
+
+fn issues_tab(s: &AppState, k: &Kit) -> El {
+    if let Some(selected_id) = &s.selected_issue_id
+        && let Some(issue) = s.issues.iter().find(|i| &i.id == selected_id)
+    {
+        return issue_detail_view(s, issue, k);
+    }
+
+    let filters = row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(filter_pill("All", None, s.status_filter.is_none(), k))
+        .child(filter_pill(
+            "Active",
+            Some("in_progress"),
+            s.status_filter.as_deref() == Some("in_progress"),
+            k,
+        ))
+        .child(filter_pill(
+            "Todo",
+            Some("todo"),
+            s.status_filter.as_deref() == Some("todo"),
+            k,
+        ))
+        .child(filter_pill(
+            "Done",
+            Some("done"),
+            s.status_filter.as_deref() == Some("done"),
+            k,
+        ));
+
+    let search_bar = row()
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(
+            TextInput::new(&s.search)
+                .placeholder("Search issues…")
+                .width(None)
+                .on_edit(|s: &mut AppState| &mut s.search)
+                .build(k)
+                .w_full()
+                .key("ios-issue-search"),
+        );
+
+    let issues = s.filtered_issues();
+    let mut list = col()
+        .key("ios-issues-list")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .scroll(ScrollSpec { stick_bottom: false });
+
+    if issues.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .py(56.0)
+                .items_center()
+                .gap(10.0)
+                .child(text("No issues").font(k.ty.ui_medium).color(k.c.text_muted))
+                .child(
+                    Button::new("New Issue")
+                        .variant(ButtonVariant::Neutral)
+                        .icon(&ICON_PLUS)
+                        .on_press(|s: &mut AppState| s.open_new_issue())
+                        .build(k),
+                ),
+        );
+    } else {
+        for issue in issues {
+            list = list.child(issue_row(issue, k));
+        }
+    }
+
+    col().w_full().h_full().child(filters).child(search_bar).child(list)
+}
+
+fn filter_pill(label: &str, value: Option<&'static str>, active: bool, k: &Kit) -> El {
+    el().key(format!("flt-{label}"))
+        .h(32.0)
+        .px(11.0)
+        .radius(999.0)
+        .center()
+        .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+        .border(1.0, if active { k.c.border_base } else { k.c.border_weak })
+        .on_press(move |s: &mut AppState| s.status_filter = value.map(str::to_owned))
+        .child(
+            text(label.to_owned())
+                .font(k.ty.small_medium)
+                .color(if active { k.c.text_base } else { k.c.text_muted }),
+        )
+}
+
+fn issue_row(issue: &Issue, k: &Kit) -> El {
+    let id = issue.id.clone();
+    let mut meta = row()
+        .gap(8.0)
+        .items_center()
+        .child(el().size(7.0, 7.0).radius(4.0).fill(theme::status_color(&issue.status)))
+        .child(text(issue.identifier.clone()).font(k.ty.small.mono()).color(k.c.text_faint));
+
+    if issue.priority != "none" {
+        meta = meta.child(
+            row()
+                .gap(4.0)
+                .items_center()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(theme::priority_color(&issue.priority)))
+                .child(
+                    text(priority_label(&issue.priority).to_owned())
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    }
+
+    col()
+        .key(format!("iss-{}", issue.id))
+        .w_full()
+        .min_h(56.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(4.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .on_press(move |s: &mut AppState| s.open_issue(id.clone()))
+        .child(meta)
+        .child(text(issue.title.clone()).font(k.ty.ui).color(k.c.text_base).wrap())
+}
+
+fn issue_detail_view(s: &AppState, issue: &Issue, k: &Kit) -> El {
+    let title_style = TextStyle::new(18.0, 600.0).lh(24.0);
+
+    let mut statuses_row1 = row().gap(6.0).items_center();
+    let mut statuses_row2 = row().gap(6.0).items_center();
+    for (idx, st) in STATUSES.iter().enumerate() {
+        let id = issue.id.clone();
+        let active = issue.status == *st;
+        let pill = el()
+            .key(format!("st-{st}"))
+            .h(34.0)
+            .px(10.0)
+            .radius(8.0)
+            .center()
+            .fill(if active { k.c.layer_02 } else { k.c.layer_01 })
+            .border(1.0, if active { k.c.border_base } else { k.c.border_weak })
+            .on_press(move |s: &mut AppState| s.update_issue_status(id.clone(), (*st).to_owned()))
+            .child(
+                row()
+                    .gap(5.0)
+                    .items_center()
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(theme::status_color(st)))
+                    .child(
+                        text(status_label(st).to_owned())
+                            .font(k.ty.small)
+                            .color(if active { k.c.text_base } else { k.c.text_muted }),
+                    ),
+            );
+        if idx < 3 {
+            statuses_row1 = statuses_row1.child(pill);
+        } else {
+            statuses_row2 = statuses_row2.child(pill);
+        }
+    }
+
+    let mut prios = row().gap(6.0).items_center();
+    for pr in PRIORITIES {
+        let id = issue.id.clone();
+        let active = issue.priority == pr;
+        prios = prios.child(
+            el().key(format!("pr-{pr}"))
+                .h(32.0)
+                .px(8.0)
+                .radius(8.0)
+                .center()
+                .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+                .border(1.0, if active { k.c.border_base } else { k.c.border_weak })
+                .on_press(move |s: &mut AppState| s.update_issue_priority(id.clone(), pr.to_owned()))
+                .child(
+                    text(priority_label(pr).to_owned())
+                        .font(k.ty.small)
+                        .color(if active { k.c.text_base } else { k.c.text_faint }),
+                ),
+        );
+    }
+
+    let body_el = if issue.body_md.trim().is_empty() {
+        text("No description").font(k.ty.body).color(k.c.text_faint)
+    } else {
+        Markdown::new(&issue.body_md).build(k)
+    };
+
+    let mut comments = col().w_full().gap(8.0);
+    if s.loading_detail {
+        comments = comments.child(text("Loading…").font(k.ty.small).color(k.c.text_faint));
+    } else {
+        for c in &s.selected_issue_comments {
+            comments = comments.child(
+                col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(4.0)
+                    .radius(8.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .child(text(c.author.clone()).font(k.ty.small_medium).color(k.c.text_muted))
+                    .child(Markdown::new(&c.body_md).build(k)),
+            );
+        }
+    }
+
+    let composer = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            TextInput::new(&s.comment_draft)
+                .placeholder("Add a comment…")
+                .width(None)
+                .on_edit(|s: &mut AppState| &mut s.comment_draft)
+                .on_submit(|s: &mut AppState, _| s.submit_comment())
+                .build(k)
+                .grow(1.0)
+                .key("ios-comment-input"),
+        )
+        .child(
+            Button::new("Send")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut AppState| s.submit_comment())
+                .build(k)
+                .key("ios-comment-send"),
+        );
+
+    col()
+        .key("ios-issue-detail")
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .padding(16.0)
+        .gap(14.0)
+        .child(text(issue.title.clone()).font(title_style).color(k.c.text_base).wrap())
+        .child(col().gap(6.0).child(statuses_row1).child(statuses_row2))
+        .child(prios)
+        .child(el().w_full().h(1.0).fill(k.c.border_weak))
+        .child(body_el)
+        .child(el().w_full().h(1.0).fill(k.c.border_weak))
+        .child(text("Comments").font(k.ty.ui_medium).color(k.c.text_muted))
+        .child(comments)
+        .child(composer)
+}
+
+fn documents_tab(s: &AppState, k: &Kit) -> El {
+    if let Some(doc_id) = &s.selected_doc_id
+        && let Some(doc) = s.documents.iter().find(|d| &d.id == doc_id)
+    {
+        return document_detail_view(s, doc, k);
+    }
+
+    let docs = s.filtered_documents();
+    let mut list = col()
+        .key("ios-docs-list")
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec { stick_bottom: false });
+
+    if docs.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .py(56.0)
+                .center()
+                .child(text("No documents").font(k.ty.ui).color(k.c.text_faint)),
+        );
+    } else {
+        for doc in docs {
+            let id = doc.id.clone();
+            let sym = if doc.format == "markdown" { &ICON_DOCS } else { &ICON_GLOBE };
+            let mut r = row()
+                .key(format!("doc-{}", doc.id))
+                .w_full()
+                .min_h(52.0)
+                .px(14.0)
+                .py(10.0)
+                .gap(10.0)
+                .items_center()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+                .on_press(move |s: &mut AppState| s.open_document(id.clone()))
+                .child(icon(sym, 16.0).color(k.c.text_muted))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(text(doc.title.clone()).font(k.ty.ui).color(k.c.text_base).wrap())
+                        .child(text(format!("/{}", doc.slug)).font(k.ty.small.mono()).color(k.c.text_faint)),
+                );
+            if doc.format != "markdown" {
+                r = r.child(
+                    el().px(6.0)
+                        .py(2.0)
+                        .radius(6.0)
+                        .fill(k.c.layer_01)
+                        .child(
+                            text(doc.format.to_uppercase())
+                                .font(k.ty.small.mono())
+                                .color(k.c.text_muted),
+                        ),
+                );
+            }
+            list = list.child(r);
+        }
+    }
+
+    list
+}
+
+fn document_detail_view(s: &AppState, doc: &Document, k: &Kit) -> El {
+    let title_style = TextStyle::new(18.0, 600.0).lh(24.0);
+
+    if doc.format != "markdown" {
+        let doc_id = doc.id.clone();
+        let size = format_bytes(doc.byte_size);
+        let meta = if size.is_empty() {
+            format!("/{} · {}", doc.slug, doc.format.to_uppercase())
+        } else {
+            format!("/{} · {} · {}", doc.slug, doc.format.to_uppercase(), size)
+        };
+        return col()
+            .w_full()
+            .h_full()
+            .center()
+            .gap(12.0)
+            .padding(24.0)
+            .child(icon(&ICON_GLOBE, 28.0).color(k.c.text_muted))
+            .child(text(doc.title.clone()).font(title_style).color(k.c.text_base).wrap())
+            .child(text(meta).font(k.ty.small.mono()).color(k.c.text_faint))
+            .child(
+                Button::new("Open in Safari")
+                    .variant(ButtonVariant::Contrast)
+                    .icon(&ICON_EXTERNAL)
+                    .on_press(move |s: &mut AppState| {
+                        s.queue_open_path(&format!("/api/documents/{doc_id}/content"));
+                    })
+                    .build(k),
+            );
+    }
+
+    if s.doc_mode == DocMode::Edit {
+        return col()
+            .w_full()
+            .h_full()
+            .padding(14.0)
+            .gap(10.0)
+            .child(
+                TextInput::new(&s.doc_title_edit)
+                    .placeholder("Title")
+                    .width(None)
+                    .on_edit(|s: &mut AppState| &mut s.doc_title_edit)
+                    .build(k)
+                    .w_full()
+                    .key("ios-doc-title"),
+            )
+            .child(
+                TextArea::new(&s.doc_body_edit)
+                    .placeholder("Write Markdown…")
+                    .return_inserts_newline(true)
+                    .on_edit(|s: &mut AppState| &mut s.doc_body_edit)
+                    .build(k)
+                    .w_full()
+                    .grow(1.0)
+                    .key("ios-doc-body"),
+            );
+    }
+
+    col()
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .padding(16.0)
+        .gap(12.0)
+        .child(text(doc.title.clone()).font(title_style).color(k.c.text_base).wrap())
+        .child(Markdown::new(&doc.body_md).build(k))
+}
+
+fn prs_tab(s: &AppState, k: &Kit) -> El {
+    if s.selected_pr_id.is_some() {
+        if s.loading_pr {
+            return col()
+                .w_full()
+                .h_full()
+                .center()
+                .child(text("Loading diff…").font(k.ty.ui).color(k.c.text_faint));
+        }
+        return DiffView::new(|s: &AppState| &s.pr_diff, |s: &mut AppState| &mut s.pr_diff)
+            .fold_row(FoldRow::Summary)
+            .build(s, k);
+    }
+
+    let prs = s.filtered_prs();
+    let mut list = col()
+        .key("ios-prs-list")
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec { stick_bottom: false });
+
+    if prs.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .py(56.0)
+                .center()
+                .child(text("No pull requests").font(k.ty.ui).color(k.c.text_faint)),
+        );
+    } else {
+        for pr in prs {
+            list = list.child(pr_row(pr, k));
+        }
+    }
+
+    list
+}
+
+fn pr_row(pr: &PullRequest, k: &Kit) -> El {
+    let id = pr.id.clone();
+    col()
+        .key(format!("pr-{}", pr.id))
+        .w_full()
+        .min_h(58.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(4.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .on_press(move |s: &mut AppState| s.open_pr(id.clone()))
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(el().size(7.0, 7.0).radius(4.0).fill(theme::ci_color(&pr.ci_status)))
+                .child(
+                    text(format!("#{}", pr.github_number))
+                        .font(k.ty.small.mono())
+                        .color(k.c.text_faint),
+                )
+                .child(
+                    text(format!("{} → {}", pr.head_ref, pr.base_ref))
+                        .font(k.ty.small.mono())
+                        .color(k.c.text_faint)
+                        .grow(1.0),
+                )
+                .child(text(pr.state.clone()).font(k.ty.small).color(k.c.text_muted)),
+        )
+        .child(text(pr.title.clone()).font(k.ty.ui).color(k.c.text_base).wrap())
+}
+
+fn settings_tab(s: &AppState, k: &Kit) -> El {
+    let mut card = col()
+        .w_full()
+        .padding(16.0)
+        .gap(14.0)
+        .radius(12.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .child(text("Connection").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(text("Server URL").font(k.ty.small).color(k.c.text_muted))
+                .child(
+                    TextInput::new(&s.server_url)
+                        .placeholder("https://tri.gart.cloud")
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.server_url)
+                        .build(k)
+                        .w_full()
+                        .key("ios-cfg-url"),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(text("API Token").font(k.ty.small).color(k.c.text_muted))
+                .child(
+                    TextInput::new(&s.token)
+                        .placeholder("tri_…")
+                        .secure()
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.token)
+                        .on_submit(|s: &mut AppState, _| s.save_settings_and_sync())
+                        .build(k)
+                        .w_full()
+                        .key("ios-cfg-token"),
+                ),
+        )
+        .child(
+            Button::new("Save & Sync")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut AppState| s.save_settings_and_sync())
+                .build(k)
+                .w_full()
+                .key("ios-cfg-save"),
+        );
+
+    if let Some(msg) = &s.status_message {
+        card = card.child(text(msg.clone()).font(k.ty.small).color(k.c.text_faint));
+    }
+
+    col()
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .padding(16.0)
+        .child(card)
+}
+
+fn new_issue_sheet(s: &AppState, k: &Kit, top: f32, bottom: f32) -> El {
+    let mut prios = row().gap(6.0).items_center();
+    for pr in PRIORITIES {
+        let active = s.new_issue_priority == pr;
+        prios = prios.child(
+            el().key(format!("ni-pr-{pr}"))
+                .h(32.0)
+                .px(8.0)
+                .radius(8.0)
+                .center()
+                .fill(if active { k.c.layer_02 } else { Color::TRANSPARENT })
+                .border(1.0, if active { k.c.border_base } else { k.c.border_weak })
+                .on_press(move |s: &mut AppState| s.new_issue_priority = pr.to_owned())
+                .child(
+                    text(priority_label(pr).to_owned())
+                        .font(k.ty.small)
+                        .color(if active { k.c.text_base } else { k.c.text_muted }),
+                ),
+        );
+    }
+
+    let card = col()
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .radius(14.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(text("New Issue").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(
+            TextInput::new(&s.new_issue_title)
+                .placeholder("Issue title")
+                .width(None)
+                .on_edit(|s: &mut AppState| &mut s.new_issue_title)
+                .on_submit(|s: &mut AppState, _| s.submit_new_issue())
+                .build(k)
+                .w_full()
+                .key("ios-ni-title"),
+        )
+        .child(
+            TextArea::new(&s.new_issue_body)
+                .placeholder("Description…")
+                .return_inserts_newline(true)
+                .on_edit(|s: &mut AppState| &mut s.new_issue_body)
+                .build(k)
+                .w_full()
+                .h(110.0)
+                .key("ios-ni-body"),
+        )
+        .child(prios)
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| s.new_issue_open = false)
+                        .build(k),
+                )
+                .child(
+                    Button::new("Create")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut AppState| s.submit_new_issue())
+                        .build(k),
+                ),
+        );
+
+    col()
+        .key("ios-new-issue-sheet")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .pt(top + 24.0)
+        .pb(bottom + 16.0)
+        .px(14.0)
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 180))
+        .child(card)
+}

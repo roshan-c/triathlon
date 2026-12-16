@@ -1,8 +1,8 @@
 {
   "name": "@triathlon/server",
   "version": "4.0.0",
-  "type": "module",
   "private": true,
+  "type": "module",
   "scripts": {
     "dev": "cf dev",
     "deploy": "cf deploy --prebuilt --mode production",
