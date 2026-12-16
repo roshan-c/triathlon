@@ -1,61 +1,116 @@
 # Triathlon
 
-A headless-first, Linear-style work tracker for solo developers, built as a Cloudflare Workers server that any client window can connect to.
+A self-hosted, Linear-style issue tracker, document workspace, and GitHub PR review client built for solo developers and small teams — powered by **Cloudflare Workers** (`Hono` + `Effect` + `D1` + `R2` + Hibernating `SyncHub` Durable Object) with Web, CLI, MCP, and native **Rune** (macOS, Windows, iOS, WebAssembly) clients.
 
-- **Server-first architecture:** One Cloudflare Worker (`Hono` + `Effect` + `D1` + `SyncHub` Hibernating Durable Object) owns all state and broadcasts live deltas to every connected window.
-- **Linear-style Web Window (`packages/web`):** Fast grouped issue list (no Kanban), keyboard navigation, GitHub PR Review & Diff (`@pierre/diffs` with inline line comments, CI checks, merge/rebase), and pure Markdown Documents.
-- **GitHub Issue & PR Sync:** GitHub App webhooks keep PRs, CI checks, and optionally synced native issues up to date without polling.
-- **Local `.tri/` mirror & CLI (`packages/cli`):** `tri pull` / `tri push` mirrors issues, docs, and events into a repo's `.tri/` folder, `tri metrics` computes lead/cycle time locally without spending Cloudflare CPU, and `tri mcp` proxies stdio MCP to the server's remote `/mcp` endpoint.
+---
+
+## Highlights
+
+- **Server-First Real-Time Sync:** One Cloudflare Worker owns all state in D1 + R2 and broadcasts live WebSocket deltas via a Hibernating Durable Object (`SyncHub`) so every open client window stays in sync instantly.
+- **Linear-Style Web UI (`packages/web`):** True-black UI, status-grouped issue list, `⌘K` command palette, keyboard triage (`j`/`k`, `s`, `p`, `c`), GitHub PR review with `@pierre/diffs` (inline line comments, CI checks, squash/merge/rebase), and Markdown + sandboxed HTML/MHTML Documents.
+- **R2-Backed HTML & MHTML Documents:** Drag-and-drop saved web pages (`.html`, `.mhtml`, `.md`) directly into Documents to archive them in Cloudflare R2 and read them offline in a CSP-hardened, sandboxed viewer.
+- **Two-Way GitHub App Integration:** Webhooks keep PRs, CI checks, reviews, and synced GitHub Issues up to date without polling, plus 1-click repository linking and backfill from Settings.
+- **Native Clients (`packages/native`):** Unified Rust workspace built with [`anomalyco/rune`](https://github.com/anomalyco/rune) targeting **macOS**, **Windows**, **iOS**, and **WebAssembly** (`/rune/`).
+- **Local `.tri/` Mirror, Metrics & MCP (`packages/cli`):**
+  - `tri pull` / `tri push` mirrors issues, docs, and events into a repo's `.tri/` directory.
+  - `tri docs upload <file>` uploads HTML/MHTML/Markdown files directly from the terminal.
+  - `tri metrics` computes lead/cycle time locally from `.tri/events.jsonl`.
+  - Remote HTTP MCP at `/mcp` and local stdio proxy via `tri mcp` (13 tools for issues, comments, docs, and PRs).
 
 ---
 
 ## Workspace Layout
 
 ```text
-cloudflare.config.ts   # Typed Cloudflare Worker, D1, Durable Object & Static Assets config
-oxlint.config.ts       # Oxlint + vendored dmmulroy/anti-slop (+ anti-slop-effect)
 packages/
   protocol/            # Shared Effect Schema entities, API contracts, WS deltas & errors
-  server/              # Hono + Effect Cloudflare Worker, D1 migrations, SyncHub DO, GitHub App, Remote MCP
-  web/                 # Linear-style React 19 + Tailwind 4 + @pierre/diffs client window
+  server/              # Hono + Effect Cloudflare Worker, D1 migrations, R2, SyncHub DO, GitHub App, Remote MCP
+    cloudflare.config.ts
+    migrations/
+  web/                 # React 19 + Tailwind 4 + @pierre/diffs web client (+ /rune/ WASM host)
   cli/                 # Effect-powered `tri` CLI, .tri/ mirror, local metrics, stdio MCP proxy
+  native/              # Unified Rust / Rune workspace (triathlon-core, desktop, ios, web wasm32)
+docs/
+  SELF_HOSTING.md      # Full Cloudflare + GitHub App deployment guide
 ```
 
 ---
 
-## Quick Start
+## Quick Start (Local Development)
 
-Requires Node.js 26 LTS+ and `pnpm` 12+.
+Requires **Node.js 26+**, **pnpm 12+**, and (for native apps) **Rust 1.90+**.
 
 ```sh
+git clone https://github.com/roshan-c/triathlon.git
+cd triathlon
 pnpm install
-pnpm check
 ```
 
-### Local Development
+1. **Apply local D1 migrations:**
 
 ```sh
-# Start the Cloudflare Worker (with local D1 + SyncHub DO)
+pnpm --filter @triathlon/server exec cf d1 migrations apply triathlon-db-dev --local --dir migrations
+```
+
+2. **Start the local Worker + Web UI** (in two terminals):
+
+```sh
+# Terminal 1: Cloudflare Worker + local D1/R2/Durable Object
 pnpm dev:server
 
-# Start the Web UI window (proxies /api and /mcp to :8787)
+# Terminal 2: Vite Web UI (proxies /api, /api/ws, /mcp to the Worker)
 pnpm dev:web
 ```
 
-### CLI
+In local dev without `GITHUB_OAUTH_CLIENT_SECRET` set, authentication is bypassed automatically so you can test immediately at `http://localhost:5173/`.
+
+To test real GitHub OAuth & webhooks locally, copy `packages/server/.dev.vars.example` to `packages/server/.dev.vars` and fill in your GitHub App credentials.
+
+---
+
+## Self-Hosting on Cloudflare
+
+See **[docs/SELF_HOSTING.md](docs/SELF_HOSTING.md)** for the complete walkthrough covering:
+
+1. Creating a GitHub App (permissions, webhook events, OAuth callback)
+2. Provisioning Cloudflare D1 & R2 and running migrations
+3. Configuring Worker secrets & deploying (`cf deploy`)
+4. Connecting the `tri` CLI, MCP clients, and native Rune apps
+
+---
+
+## Building Native & WASM Apps (`packages/native`)
 
 ```sh
-tri login --url https://tri.example.com --token tri_...
-tri init --key TRI --name "Triathlon" --repo owner/repo
-tri pull
-tri ls
-tri new "Add inline review comments" -p high --gh-sync
-tri push
-tri metrics --format md
+cd packages/native
+
+# Run workspace tests
+cargo test --workspace
+
+# macOS (.app bundle)
+BUNDLE_ID=com.example.triathlon ./bundle-macos.sh
+
+# Windows (.exe + Start Menu shortcut)
+powershell -ExecutionPolicy Bypass -File .\bundle-windows.ps1
+
+# iOS (Simulator or Device .app / .ipa)
+BUNDLE_ID=com.example.triathlon.ios ./bundle-ios.sh --target sim --release
+
+# WebAssembly (/rune/ bundle)
+powershell -ExecutionPolicy Bypass -File .\bundle-web.ps1
+```
+
+---
+
+## Verification
+
+```sh
+pnpm check   # oxlint (+ anti-slop), oxfmt --check, tsc --noEmit, vitest
+pnpm build   # Build protocol, server, web, and cli
 ```
 
 ---
 
 ## License
 
-MIT
+[MIT](LICENSE)

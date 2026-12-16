@@ -14,7 +14,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$SCRIPT_DIR/target/release/Triathlon" "$APP_DIR/Contents/MacOS/Triathlon"
 chmod +x "$APP_DIR/Contents/MacOS/Triathlon"
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+BUNDLE_ID="${BUNDLE_ID:-dev.triathlon.desktop}"
+
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -24,7 +26,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key>
   <string>Triathlon</string>
   <key>CFBundleIdentifier</key>
-  <string>cloud.gart.triathlon</string>
+  <string>${BUNDLE_ID}</string>
   <key>CFBundleVersion</key>
   <string>0.2.0</string>
   <key>CFBundleShortVersionString</key>

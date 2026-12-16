@@ -752,7 +752,7 @@ fn settings_tab(s: &AppState, k: &Kit) -> El {
                 .child(text("Server URL").font(k.ty.small).color(k.c.text_muted))
                 .child(
                     TextInput::new(&s.server_url)
-                        .placeholder("https://tri.gart.cloud")
+                        .placeholder("https://triathlon.example.com")
                         .width(None)
                         .on_edit(|s: &mut AppState| &mut s.server_url)
                         .build(k)

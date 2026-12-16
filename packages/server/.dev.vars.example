@@ -6,7 +6,7 @@ GITHUB_OAUTH_CLIENT_ID=Iv23liXXXXXXXXXXXXXX
 GITHUB_OAUTH_CLIENT_SECRET=your_github_app_client_secret
 
 # Solo-user lock (only this GitHub username can sign in)
-ALLOWED_GITHUB_LOGIN=roshan-c
+ALLOWED_GITHUB_LOGIN=your-github-username
 
 # Cookie signing secret (openssl rand -hex 32)
 SESSION_SECRET=replace_with_random_64_hex_chars
@@ -23,3 +23,7 @@ GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA...\n--
 # Optional: set to "true" to bypass GitHub OAuth during local dev even when
 # GITHUB_OAUTH_CLIENT_SECRET is set.
 # DEV_BYPASS_AUTH=true
+
+# Production deploy settings (used by packages/server/cloudflare.config.ts)
+# D1_DATABASE_ID=your-cloudflare-d1-database-uuid
+# CLOUDFLARE_DOMAIN=triathlon.example.com

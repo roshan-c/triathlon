@@ -1606,7 +1606,7 @@ impl AppState {
 
     pub fn apply_demo_scene(&mut self) {
         self.view = View::Issues;
-        self.auth_state = AuthState::Authenticated("roshan-c".to_owned());
+        self.auth_state = AuthState::Authenticated("octocat".to_owned());
         self.error = None;
         self.syncing = false;
         self.ws_connected = true;
@@ -1614,7 +1614,7 @@ impl AppState {
             id: "proj-1".into(),
             key: "TRI".into(),
             name: "Triathlon".into(),
-            github_repo: Some("roshan-c/triathlon".into()),
+            github_repo: Some("acme/triathlon".into()),
             github_installation_id: Some(12345),
             created_at: "2026-12-15T10:00:00Z".into(),
             updated_at: "2026-12-16T12:00:00Z".into(),
@@ -1712,7 +1712,7 @@ impl AppState {
             head_ref: "feat/r2-docs".into(),
             head_sha: "53471b8".into(),
             base_ref: "main".into(),
-            author: "roshan-c".into(),
+            author: "octocat".into(),
             ci_status: "success".into(),
             review_state: "pending".into(),
             linked_issue_ids: vec!["iss-2".into()],

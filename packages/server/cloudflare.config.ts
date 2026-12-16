@@ -5,7 +5,12 @@ export default defineConfig(({ mode }) => {
   const isProd = mode === "production";
   const workerName = isProd ? "triathlon" : `triathlon-${mode}`;
 
-  const domains = isProd ? ["tri.gart.cloud"] : [];
+  const domains = isProd
+    ? (process.env.CLOUDFLARE_DOMAIN ?? "")
+        .split(",")
+        .map((d) => d.trim())
+        .filter((d) => d.length > 0)
+    : [];
 
   return {
     worker: {

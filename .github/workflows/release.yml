@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  cli-bundle:
+    name: Build standalone CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @triathlon/protocol build && pnpm --filter @triathlon/cli build
+      - run: pnpm dlx esbuild packages/cli/dist/index.js --bundle --platform=node --format=esm --outfile=tri.mjs --banner:js="#!/usr/bin/env node"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tri-cli
+          path: tri.mjs
+
+  macos-app:
+    name: Build macOS app (arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/native -> target
+      - working-directory: packages/native
+        run: |
+          ./bundle-macos.sh
+          (cd target && zip -qry Triathlon-macos-arm64.app.zip Triathlon.app)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-app
+          path: packages/native/target/Triathlon-macos-arm64.app.zip
+
+  windows-app:
+    name: Build Windows app (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/native -> target
+      - working-directory: packages/native
+        run: |
+          cargo build -p triathlon-desktop --release
+          Copy-Item target\release\Triathlon.exe target\Triathlon-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-app
+          path: packages/native/target/Triathlon-windows-x64.exe
+
+  web-wasm:
+    name: Build Rune WebAssembly bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/native -> target
+      - working-directory: packages/native
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          cargo build -p triathlon-web --target wasm32-unknown-unknown --release
+          mkdir -p target/web-rune
+          wasm-bindgen target/wasm32-unknown-unknown/release/triathlon_web.wasm --target web --no-typescript --out-dir target/web-rune
+          HASH=$(sha256sum target/web-rune/triathlon_web_bg.wasm | cut -c1-8)
+          sed -E "s/triathlon_web_bg\.wasm(\?v=[a-zA-Z0-9_-]+)?/triathlon_web_bg.wasm?v=${HASH}/g" apps/web/index.html > target/web-rune/index.html
+          tar -czf target/triathlon-rune-web.tar.gz -C target/web-rune .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-wasm
+          path: packages/native/target/triathlon-rune-web.tar.gz
+
+  publish-release:
+    name: Create GitHub Release
+    needs: [cli-bundle, macos-app, windows-app, web-wasm]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-artifacts/*

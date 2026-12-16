@@ -89,7 +89,7 @@ pub fn save_cache(sync: &SyncResponse) {
 
 fn default_config() -> UserConfig {
     UserConfig {
-        server_url: "https://tri.gart.cloud".to_owned(),
+        server_url: String::new(),
         token: String::new(),
     }
 }
