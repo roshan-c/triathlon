@@ -1,21 +1,35 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 
-use rune::{TextEdit, Waker};
+#[cfg(target_arch = "wasm32")]
+use rune::AppHandle;
+use rune::TextEdit;
+#[cfg(not(target_arch = "wasm32"))]
+use rune::Waker;
 use rune_kit::diff::{Annotation, DiffState, LineRange, LineRef, Side, parse as parse_diff};
 use rune_kit::shell::PaneState;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::api::{ApiClient, load_cache, load_config, save_config};
 use crate::models::{
     CreateIssueInput, Document, Issue, IssueComment, IssueDetailResponse, PRIORITIES,
     PrDetailResponse, PrInlineCommentInput, Project, PullRequest, STATUSES, SyncResponse,
-    UpdateDocumentInput, UpdateIssueInput, UserConfig,
+    UpdateDocumentInput, UpdateIssueInput,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::models::UserConfig;
+#[cfg(target_arch = "wasm32")]
+use crate::web_api::{WebClient, connect_web_ws};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::ws::spawn_ws_loop;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -123,28 +137,45 @@ pub struct AppState {
     pub pr_inline_target: Option<LineRange>,
     pub pr_inline_draft: TextEdit,
 
-    // Background channel & WS lifecycle
+    // Background channel & WS lifecycle (native) / AppHandle (wasm32)
+    #[cfg(not(target_arch = "wasm32"))]
     tx: Sender<ApiEvent>,
+    #[cfg(not(target_arch = "wasm32"))]
     rx: Receiver<ApiEvent>,
+    #[cfg(not(target_arch = "wasm32"))]
     waker: Option<Waker>,
+    #[cfg(not(target_arch = "wasm32"))]
     ws_gen: Arc<AtomicU64>,
+    #[cfg(target_arch = "wasm32")]
+    web_handle: Option<AppHandle<AppState>>,
 }
 
 impl AppState {
     pub fn new() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let cfg = load_config();
+        #[cfg(not(target_arch = "wasm32"))]
         let (tx, rx) = mpsc::channel();
+        #[cfg(not(target_arch = "wasm32"))]
         let initial_view = if cfg.token.trim().is_empty() {
             View::Settings
         } else {
             View::Issues
         };
+        #[cfg(target_arch = "wasm32")]
+        let initial_view = View::Issues;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let (initial_url, initial_token) = (cfg.server_url, cfg.token);
+        #[cfg(target_arch = "wasm32")]
+        let (initial_url, initial_token) = (String::new(), String::new());
+
         let mut state = Self {
             sidebar: PaneState::new(224.0).range(176.0, 320.0),
             view: initial_view,
             dark_mode: true,
-            server_url: TextEdit::new(cfg.server_url),
-            token: TextEdit::new(cfg.token),
+            server_url: TextEdit::new(initial_url),
+            token: TextEdit::new(initial_token),
             syncing: false,
             ws_connected: false,
             status_message: None,
@@ -180,12 +211,19 @@ impl AppState {
             loading_pr: false,
             pr_inline_target: None,
             pr_inline_draft: TextEdit::new(""),
+            #[cfg(not(target_arch = "wasm32"))]
             tx,
+            #[cfg(not(target_arch = "wasm32"))]
             rx,
+            #[cfg(not(target_arch = "wasm32"))]
             waker: None,
+            #[cfg(not(target_arch = "wasm32"))]
             ws_gen: Arc::new(AtomicU64::new(0)),
+            #[cfg(target_arch = "wasm32")]
+            web_handle: None,
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
         if state.has_credentials()
             && let Some(cached) = load_cache()
         {
@@ -197,18 +235,38 @@ impl AppState {
         state
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_waker(&mut self, waker: Waker) {
         self.waker = Some(waker);
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_web_handle(&mut self, handle: AppHandle<AppState>) {
+        self.web_handle = Some(handle);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn client(&self) -> ApiClient {
         ApiClient::new(&self.server_url.text, &self.token.text)
     }
 
-    pub fn has_credentials(&self) -> bool {
-        !self.server_url.text.trim().is_empty() && !self.token.text.trim().is_empty()
+    #[cfg(target_arch = "wasm32")]
+    pub fn web_client(&self) -> WebClient {
+        WebClient::new(&self.server_url.text, &self.token.text)
     }
 
+    pub fn has_credentials(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            true
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            !self.server_url.text.trim().is_empty() && !self.token.text.trim().is_empty()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn(&self, work: impl FnOnce(ApiClient) -> ApiEvent + Send + 'static) {
         let client = self.client();
         let tx = self.tx.clone();
@@ -222,19 +280,51 @@ impl AppState {
         });
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn spawn_web<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ApiEvent> + 'static,
+    {
+        let Some(handle) = self.web_handle.clone() else {
+            return;
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            let event = fut.await;
+            handle.update(move |s, _| {
+                s.apply_event(event);
+            });
+        });
+    }
+
     pub fn start_realtime(&mut self) {
         if !self.has_credentials() {
             return;
         }
-        let next_gen = self.ws_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        spawn_ws_loop(
-            self.server_url.text.clone(),
-            self.token.text.clone(),
-            next_gen,
-            self.ws_gen.clone(),
-            self.tx.clone(),
-            self.waker.clone(),
-        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let next_gen = self.ws_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            spawn_ws_loop(
+                self.server_url.text.clone(),
+                self.token.text.clone(),
+                next_gen,
+                self.ws_gen.clone(),
+                self.tx.clone(),
+                self.waker.clone(),
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(handle) = self.web_handle.clone() {
+            let h1 = handle.clone();
+            let h2 = handle;
+            connect_web_ws(
+                move |connected| {
+                    h1.update(move |s, _| s.apply_event(ApiEvent::WsStatus(connected)));
+                },
+                move || {
+                    h2.update(|s, _| s.apply_event(ApiEvent::WsDelta));
+                },
+            );
+        }
     }
 
     pub fn start_sync(&mut self) {
@@ -245,17 +335,26 @@ impl AppState {
         }
         self.syncing = true;
         self.error = None;
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn(|client| ApiEvent::SyncLoaded(client.sync()));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::SyncLoaded(client.sync().await) });
+        }
     }
 
     pub fn save_settings_and_sync(&mut self) {
-        let cfg = UserConfig {
-            server_url: self.server_url.text.trim().to_owned(),
-            token: self.token.text.trim().to_owned(),
-        };
-        if let Err(err) = save_config(&cfg) {
-            self.error = Some(err);
-            return;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cfg = UserConfig {
+                server_url: self.server_url.text.trim().to_owned(),
+                token: self.token.text.trim().to_owned(),
+            };
+            if let Err(err) = save_config(&cfg) {
+                self.error = Some(err);
+                return;
+            }
         }
         self.status_message = Some("Saved config".to_owned());
         self.view = View::Issues;
@@ -467,10 +566,19 @@ impl AppState {
         self.selected_issue_comments.clear();
         self.comment_draft = TextEdit::new("");
         self.loading_detail = true;
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn(move |client| {
             let res = client.get_issue(&id);
             ApiEvent::IssueDetailLoaded(id, res)
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.get_issue(&id).await;
+                ApiEvent::IssueDetailLoaded(id, res)
+            });
+        }
     }
 
     pub fn update_issue_status(&mut self, id: String, status: String) {
@@ -478,14 +586,18 @@ impl AppState {
         if let Some(issue) = self.issues.iter_mut().find(|i| i.id == id) {
             issue.status = status.clone();
         }
-        self.spawn(move |client| {
-            let input = UpdateIssueInput {
-                status: Some(status),
-                revision: rev,
-                ..Default::default()
-            };
-            ApiEvent::IssueUpdated(client.update_issue(&id, &input))
-        });
+        let input = UpdateIssueInput {
+            status: Some(status),
+            revision: rev,
+            ..Default::default()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| ApiEvent::IssueUpdated(client.update_issue(&id, &input)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::IssueUpdated(client.update_issue(&id, &input).await) });
+        }
     }
 
     pub fn update_issue_priority(&mut self, id: String, priority: String) {
@@ -493,14 +605,18 @@ impl AppState {
         if let Some(issue) = self.issues.iter_mut().find(|i| i.id == id) {
             issue.priority = priority.clone();
         }
-        self.spawn(move |client| {
-            let input = UpdateIssueInput {
-                priority: Some(priority),
-                revision: rev,
-                ..Default::default()
-            };
-            ApiEvent::IssueUpdated(client.update_issue(&id, &input))
-        });
+        let input = UpdateIssueInput {
+            priority: Some(priority),
+            revision: rev,
+            ..Default::default()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| ApiEvent::IssueUpdated(client.update_issue(&id, &input)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::IssueUpdated(client.update_issue(&id, &input).await) });
+        }
     }
 
     pub fn submit_comment(&mut self) {
@@ -512,10 +628,19 @@ impl AppState {
             return;
         }
         self.comment_draft = TextEdit::new("");
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn(move |client| {
             let res = client.add_comment(&issue_id, &body);
             ApiEvent::CommentAdded(issue_id, res)
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.add_comment(&issue_id, &body).await;
+                ApiEvent::CommentAdded(issue_id, res)
+            });
+        }
     }
 
     pub fn open_new_issue(&mut self) {
@@ -551,7 +676,13 @@ impl AppState {
             priority: self.new_issue_priority.clone(),
         };
         self.new_issue_open = false;
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn(move |client| ApiEvent::IssueCreated(client.create_issue(&input)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::IssueCreated(client.create_issue(&input).await) });
+        }
     }
 
     pub fn open_document(&mut self, id: String) {
@@ -580,42 +711,59 @@ impl AppState {
             revision: doc.revision,
         };
         self.status_message = Some("Saving…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn(move |client| ApiEvent::DocumentUpdated(client.update_document(&doc_id, &input)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                ApiEvent::DocumentUpdated(client.update_document(&doc_id, &input).await)
+            });
+        }
     }
 
     pub fn upload_dropped_files(&mut self, paths: &[PathBuf]) {
-        let Some(project_id) = self
-            .active_project_id
-            .clone()
-            .or_else(|| self.projects.first().map(|p| p.id.clone()))
-        else {
-            self.error = Some("Create or sync a project before uploading documents.".to_owned());
-            return;
-        };
-        let supported: Vec<PathBuf> = paths
-            .iter()
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|ext| {
-                        matches!(
-                            ext.to_ascii_lowercase().as_str(),
-                            "html" | "htm" | "mhtml" | "mht" | "md" | "markdown"
-                        )
-                    })
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        if supported.is_empty() {
-            self.error = Some("Drop .html, .mhtml, or .md files to upload.".to_owned());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = paths;
+            self.error = Some("Use the Web / Documents view to upload HTML/MHTML files in a browser.".to_owned());
             return;
         }
-        self.uploading_doc = true;
-        self.status_message = Some(format!("Uploading {} file(s)…", supported.len()));
-        for path in supported {
-            let pid = project_id.clone();
-            self.spawn(move |client| ApiEvent::DocumentUploaded(client.upload_document(&pid, &path)));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(project_id) = self
+                .active_project_id
+                .clone()
+                .or_else(|| self.projects.first().map(|p| p.id.clone()))
+            else {
+                self.error = Some("Create or sync a project before uploading documents.".to_owned());
+                return;
+            };
+            let supported: Vec<PathBuf> = paths
+                .iter()
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "html" | "htm" | "mhtml" | "mht" | "md" | "markdown"
+                            )
+                        })
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
+            if supported.is_empty() {
+                self.error = Some("Drop .html, .mhtml, or .md files to upload.".to_owned());
+                return;
+            }
+            self.uploading_doc = true;
+            self.status_message = Some(format!("Uploading {} file(s)…", supported.len()));
+            for path in supported {
+                let pid = project_id.clone();
+                self.spawn(move |client| ApiEvent::DocumentUploaded(client.upload_document(&pid, &path)));
+            }
         }
     }
 
@@ -626,10 +774,19 @@ impl AppState {
         self.pr_inline_target = None;
         self.pr_inline_draft = TextEdit::new("");
         self.loading_pr = true;
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn(move |client| {
             let res = client.get_pr(&id);
             ApiEvent::PrDetailLoaded(id, res)
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.get_pr(&id).await;
+                ApiEvent::PrDetailLoaded(id, res)
+            });
+        }
     }
 
     pub fn start_pr_inline_comment(&mut self, range: LineRange) {
@@ -653,7 +810,7 @@ impl AppState {
             .pr_diff
             .files()
             .get(range.file)
-            .map(|f| f.path.clone())
+            .map(|f| f.path().to_owned())
             .unwrap_or_default();
         if path.is_empty() {
             return;
@@ -665,16 +822,25 @@ impl AppState {
         let line = range.end.line as i64;
         self.pr_inline_draft = TextEdit::new("");
         self.status_message = Some("Posting review comment…".to_owned());
+        let comment = PrInlineCommentInput {
+            path,
+            line,
+            side,
+            body,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn(move |client| {
-            let comment = PrInlineCommentInput {
-                path,
-                line,
-                side,
-                body: body.clone(),
-            };
             let res = client.submit_pr_review(&pr_id, "COMMENT", "", vec![comment]);
             ApiEvent::PrReviewed(pr_id, "commented".to_owned(), res)
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.submit_pr_review(&pr_id, "COMMENT", "", vec![comment]).await;
+                ApiEvent::PrReviewed(pr_id, "commented".to_owned(), res)
+            });
+        }
     }
 
     pub fn submit_pr_verdict(&mut self, event: &'static str) {
@@ -687,10 +853,19 @@ impl AppState {
             "changes_requested"
         };
         self.status_message = Some(format!("Submitting {event}…"));
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn(move |client| {
             let res = client.submit_pr_review(&pr_id, event, "", Vec::new());
             ApiEvent::PrReviewed(pr_id, review_state.to_owned(), res)
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.submit_pr_review(&pr_id, event, "", Vec::new()).await;
+                ApiEvent::PrReviewed(pr_id, review_state.to_owned(), res)
+            });
+        }
     }
 
     pub fn merge_selected_pr(&mut self, method: &'static str) {
@@ -698,10 +873,19 @@ impl AppState {
             return;
         };
         self.status_message = Some(format!("Merging ({method})…"));
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn(move |client| {
             let res = client.merge_pr(&pr_id, method);
             ApiEvent::PrMerged(pr_id, res)
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.merge_pr(&pr_id, method).await;
+                ApiEvent::PrMerged(pr_id, res)
+            });
+        }
     }
 
     pub fn rerun_selected_pr_checks(&mut self) {
@@ -709,22 +893,47 @@ impl AppState {
             return;
         };
         self.status_message = Some("Re-running CI checks…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn(move |client| ApiEvent::PrChecksRerun(client.rerun_pr_checks(&pr_id)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::PrChecksRerun(client.rerun_pr_checks(&pr_id).await) });
+        }
     }
 
     pub fn queue_open_path(&mut self, path_suffix: &str) {
         let base = self.server_url.text.trim().trim_end_matches('/');
-        self.pending_open_url = Some(format!("{base}{path_suffix}"));
-        if let Some(w) = &self.waker {
-            w();
+        let url = if base.is_empty() {
+            path_suffix.to_owned()
+        } else {
+            format!("{base}{path_suffix}")
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = rune::web::open_url(&url);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pending_open_url = Some(url);
+            if let Some(w) = &self.waker {
+                w();
+            }
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn poll_events(&mut self) -> bool {
         let mut changed = false;
         while let Ok(event) = self.rx.try_recv() {
             changed = true;
-            match event {
+            self.apply_event(event);
+        }
+        changed
+    }
+
+    pub fn apply_event(&mut self, event: ApiEvent) {
+        match event {
                 ApiEvent::WsStatus(connected) => {
                     self.ws_connected = connected;
                 }
@@ -820,7 +1029,7 @@ impl AppState {
                             if let Some(line) = comment.line
                                 && line > 0
                                 && let Some(file_idx) =
-                                    diff.files().iter().position(|f| f.path == comment.path)
+                                    diff.files().iter().position(|f| f.path() == comment.path.as_str())
                             {
                                 let side = if comment.side == "LEFT" {
                                     Side::Old
@@ -872,9 +1081,7 @@ impl AppState {
                 ApiEvent::PrChecksRerun(Err(err)) => {
                     self.error = Some(err);
                 }
-            }
         }
-        changed
     }
 
     pub fn filtered_issues(&self) -> Vec<&Issue> {

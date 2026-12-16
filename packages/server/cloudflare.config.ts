@@ -16,7 +16,7 @@ export default defineConfig(({ mode }) => {
       domains,
       assets: {
         notFoundHandling: "single-page-application",
-        runWorkerFirst: ["/api/*", "/webhooks/*", "/mcp"],
+        runWorkerFirst: ["/api/*", "/webhooks/*", "/mcp", "/rune/triathlon_web_bg.wasm"],
       },
       exports: {
         SyncHub: exports.durableObject({ storage: "sqlite" }),

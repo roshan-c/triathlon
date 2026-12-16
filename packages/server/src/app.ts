@@ -385,6 +385,25 @@ export const createApp = () => {
     return c.json({ error: err.message, code: "INTERNAL_ERROR" }, 500);
   });
 
+  app.get("/rune/triathlon_web_bg.wasm", async (c) => {
+    if (c.env.DOCS_BUCKET === undefined) {
+      return c.json({ error: "R2 storage is not configured", code: "STORAGE_UNAVAILABLE" }, 503);
+    }
+
+    const object = await c.env.DOCS_BUCKET.get("web-rune/triathlon_web_bg.wasm");
+
+    if (object === null) {
+      return c.json({ error: "Rune WASM bundle not found", code: "NOT_FOUND" }, 404);
+    }
+
+    const headers = new Headers();
+
+    headers.set("Content-Type", "application/wasm");
+    headers.set("Cache-Control", "public, max-age=3600");
+
+    return new Response(object.body, { status: 200, headers });
+  });
+
   app.get("/api/auth/me", (c) => {
     const auth = c.get("auth");
 

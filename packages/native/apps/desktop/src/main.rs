@@ -75,11 +75,11 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
     }
 
     if s.view == View::Issues && s.selected_issue_id.is_none() {
-        if ev.key == Key::Character('j') || ev.key == Key::Down {
+        if matches!(&ev.key, Key::Text(t) if t == "j") || ev.key == Key::Down {
             s.move_issue_focus(1);
             return true;
         }
-        if ev.key == Key::Character('k') || ev.key == Key::Up {
+        if matches!(&ev.key, Key::Text(t) if t == "k") || ev.key == Key::Up {
             s.move_issue_focus(-1);
             return true;
         }
@@ -90,11 +90,11 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
     }
 
     if s.view == View::Issues {
-        if ev.key == Key::Character('s') {
+        if matches!(&ev.key, Key::Text(t) if t == "s") {
             s.cycle_focused_status();
             return true;
         }
-        if ev.key == Key::Character('p') {
+        if matches!(&ev.key, Key::Text(t) if t == "p") {
             s.cycle_focused_priority();
             return true;
         }
@@ -166,6 +166,7 @@ mod tests {
         assert_eq!(rt.state.focused_issue_idx, 1);
 
         rt.state.open_palette();
+        rt.invalidate();
         rt.frame(1.0 / 60.0);
         assert!(rt.find("palette-modal").is_some());
     }

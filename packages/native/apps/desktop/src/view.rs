@@ -870,7 +870,7 @@ fn prs_view(s: &AppState, k: &Kit) -> El {
                             .radius(8.0)
                             .fill(kc.c.layer_01)
                             .border(1.0, kc.c.border_weak)
-                            .child(text(a.body.clone()).font(kc.ty.small).color(kc.c.text_base).wrap()),
+                            .child(text(a.id.clone()).font(kc.ty.small).color(kc.c.text_base).wrap()),
                     )
             })
             .on_comment(|s: &mut AppState, lines, _| s.start_pr_inline_comment(lines))

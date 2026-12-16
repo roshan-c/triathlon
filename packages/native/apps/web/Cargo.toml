@@ -1,0 +1,17 @@
+[package]
+name = "triathlon-web"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "triathlon_web"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true
+triathlon-core.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true

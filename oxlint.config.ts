@@ -16,6 +16,7 @@ export default defineConfig({
     "tools/oxlint/anti-slop/**",
     "dist/**",
     "**/dist/**",
+    "packages/web/public/rune/**",
     ".cf/**",
     ".wrangler/**",
     "node_modules/**",
