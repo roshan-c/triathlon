@@ -10,9 +10,13 @@ use rune_kit::{
     SegmentedControl, TextArea, TextInput,
 };
 use triathlon_core::models::{
-    Document, Issue, PRIORITIES, PullRequest, STATUSES, format_bytes, priority_label, status_label,
+    Document, Issue, PRIORITIES, PullRequest, STATUSES, priority_label, status_label,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use triathlon_core::models::format_bytes;
 use triathlon_core::state::{AppState, DocMode, View};
+#[cfg(target_arch = "wasm32")]
+use triathlon_core::state::AuthState;
 use triathlon_core::theme::{
     self, ICON_BACK, ICON_CHECK, ICON_DOCS, ICON_EXTERNAL, ICON_GLOBE, ICON_ISSUES, ICON_PLUS,
     ICON_PRS, ICON_REFRESH, ICON_SETTINGS,
@@ -25,6 +29,13 @@ const MOD_KEY: &str = "Ctrl+";
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let k = theme::kit(s.dark_mode);
+    #[cfg(target_arch = "wasm32")]
+    match &s.auth_state {
+        AuthState::Checking => return auth_checking_view(&k),
+        AuthState::Unauthenticated => return auth_signin_view(s, &k),
+        AuthState::Authenticated(_) => {}
+    }
+
     let main_pane = match s.view {
         View::Issues => issues_view(s, &k),
         View::Documents => documents_view(s, &k),
@@ -103,8 +114,8 @@ fn sidebar_view(s: &AppState, k: &Kit) -> El {
                 .height(30.0)
                 .selected(s.view == View::Issues)
                 .on_select(|s: &mut AppState, _| {
-                    s.view = View::Issues;
                     s.selected_issue_id = None;
+                    s.set_view(View::Issues);
                 })
                 .build(k)
                 .key("sb-issues"),
@@ -115,7 +126,7 @@ fn sidebar_view(s: &AppState, k: &Kit) -> El {
                 .detail(doc_count)
                 .height(30.0)
                 .selected(s.view == View::Documents)
-                .on_select(|s: &mut AppState, _| s.view = View::Documents)
+                .on_select(|s: &mut AppState, _| s.set_view(View::Documents))
                 .build(k)
                 .key("sb-docs"),
         )
@@ -126,8 +137,8 @@ fn sidebar_view(s: &AppState, k: &Kit) -> El {
                 .height(30.0)
                 .selected(s.view == View::Prs)
                 .on_select(|s: &mut AppState, _| {
-                    s.view = View::Prs;
                     s.selected_pr_id = None;
+                    s.set_view(View::Prs);
                 })
                 .build(k)
                 .key("sb-prs"),
@@ -138,7 +149,7 @@ fn sidebar_view(s: &AppState, k: &Kit) -> El {
                 .detail(format!("{MOD_KEY},"))
                 .height(30.0)
                 .selected(s.view == View::Settings)
-                .on_select(|s: &mut AppState, _| s.view = View::Settings)
+                .on_select(|s: &mut AppState, _| s.set_view(View::Settings))
                 .build(k)
                 .key("sb-settings"),
         );
@@ -153,6 +164,7 @@ fn sidebar_view(s: &AppState, k: &Kit) -> El {
                 s.selected_doc_id = None;
                 s.selected_pr_id = None;
                 s.focused_issue_idx = 0;
+                s.sync_doc_overlay();
             })
             .build(k)
             .key("proj-all"),
@@ -172,6 +184,7 @@ fn sidebar_view(s: &AppState, k: &Kit) -> El {
                     s.selected_doc_id = None;
                     s.selected_pr_id = None;
                     s.focused_issue_idx = 0;
+                    s.sync_doc_overlay();
                 })
                 .build(k)
                 .key(format!("proj-{}", project.id)),
@@ -249,15 +262,24 @@ fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
     let mut trailing = row().gap(6.0).items_center().child(live_dot);
 
     if s.view == View::Issues && s.selected_issue_id.is_some() {
-        trailing = trailing.child(
-            Button::new("Back")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .icon(&ICON_BACK)
-                .on_press(|s: &mut AppState| s.selected_issue_id = None)
-                .build(k)
-                .key("tb-issue-back"),
-        );
+        trailing = trailing
+            .child(
+                Button::new("Delete")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.delete_selected_issue())
+                    .build(k)
+                    .key("tb-issue-delete"),
+            )
+            .child(
+                Button::new("Back")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .icon(&ICON_BACK)
+                    .on_press(|s: &mut AppState| s.selected_issue_id = None)
+                    .build(k)
+                    .key("tb-issue-back"),
+            );
     } else if s.view == View::Prs && s.selected_pr_id.is_some() {
         let split = s.pr_diff.mode() == DiffMode::Split;
         let diff_toggle = SegmentedControl::new(&["Unified", "Split"], Some(split as usize))
@@ -321,19 +343,44 @@ fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
                         .key("tb-doc-save"),
                 );
             }
+            trailing = trailing.child(
+                Button::new("Delete")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.delete_selected_document())
+                    .build(k)
+                    .key("tb-doc-delete"),
+            );
         } else {
             let doc_id = doc.id.clone();
-            trailing = trailing.child(
-                Button::new("Open")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .icon(&ICON_EXTERNAL)
-                    .on_press(move |s: &mut AppState| {
-                        s.queue_open_path(&format!("/api/documents/{doc_id}/content"));
-                    })
-                    .build(k)
-                    .key("tb-doc-open"),
-            );
+            trailing = trailing
+                .child(
+                    Button::new(if s.doc_allow_scripts { "Scripts: Sandbox" } else { "Scripts: Off" })
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.toggle_doc_scripts())
+                        .build(k)
+                        .key("tb-doc-scripts"),
+                )
+                .child(
+                    Button::new("Open")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .icon(&ICON_EXTERNAL)
+                        .on_press(move |s: &mut AppState| {
+                            s.queue_open_path(&format!("/api/documents/{doc_id}/content"));
+                        })
+                        .build(k)
+                        .key("tb-doc-open"),
+                )
+                .child(
+                    Button::new("Delete")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.delete_selected_document())
+                        .build(k)
+                        .key("tb-doc-delete-rich"),
+                );
         }
     }
 
@@ -448,6 +495,33 @@ fn issues_view(s: &AppState, k: &Kit) -> El {
                         .build(k),
                 ),
         );
+    } else if s.status_filter.is_none() && s.search.text.trim().is_empty() {
+        let focused_id = issues.get(s.focused_issue_idx).map(|i| i.id.as_str());
+        let group_order = ["in_progress", "in_review", "todo", "backlog", "done", "canceled"];
+        for st in group_order {
+            let group: Vec<&Issue> = issues.iter().copied().filter(|i| i.status == st).collect();
+            if group.is_empty() {
+                continue;
+            }
+            list = list.child(
+                row()
+                    .key(format!("grp-{st}"))
+                    .w_full()
+                    .h(28.0)
+                    .px(16.0)
+                    .gap(8.0)
+                    .items_center()
+                    .fill(k.c.layer_01)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(theme::status_color(st)))
+                    .child(text(status_label(st).to_owned()).font(k.ty.small_medium).color(k.c.text_muted))
+                    .child(text(group.len().to_string()).font(k.ty.small.mono()).color(k.c.text_faint)),
+            );
+            for issue in group {
+                let is_focused = focused_id == Some(issue.id.as_str());
+                list = list.child(issue_row(issue, is_focused, k));
+            }
+        }
     } else {
         for (idx, issue) in issues.iter().enumerate() {
             list = list.child(issue_row(issue, idx == s.focused_issue_idx, k));
@@ -658,6 +732,30 @@ fn documents_view(s: &AppState, k: &Kit) -> El {
     }
 
     let docs = s.filtered_documents();
+    let doc_actions = row()
+        .w_full()
+        .px(4.0)
+        .pb(6.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            Button::new("New")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .icon(&ICON_PLUS)
+                .on_press(|s: &mut AppState| s.create_new_document())
+                .build(k)
+                .key("doc-new-btn"),
+        )
+        .child(
+            Button::new("Upload")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.trigger_web_upload())
+                .build(k)
+                .key("doc-upload-btn"),
+        );
+
     let mut list_pane = col()
         .w(230.0)
         .h_full()
@@ -665,7 +763,8 @@ fn documents_view(s: &AppState, k: &Kit) -> El {
         .fill(k.c.bg_base)
         .padding(8.0)
         .gap(2.0)
-        .scroll(ScrollSpec { stick_bottom: false });
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(doc_actions);
 
     for doc in &docs {
         let id = doc.id.clone();
@@ -722,35 +821,48 @@ fn documents_view(s: &AppState, k: &Kit) -> El {
 
 fn document_detail_pane(s: &AppState, doc: &Document, k: &Kit) -> El {
     if doc.format != "markdown" {
-        let doc_id = doc.id.clone();
-        let size = format_bytes(doc.byte_size);
-        let meta = if size.is_empty() {
-            format!("/{} · {}", doc.slug, doc.format.to_uppercase())
-        } else {
-            format!("/{} · {} · {}", doc.slug, doc.format.to_uppercase(), size)
-        };
-        return col()
-            .grow(1.0)
-            .h_full()
-            .center()
-            .gap(12.0)
-            .padding(32.0)
-            .child(icon(&ICON_GLOBE, 28.0).color(k.c.text_muted))
-            .child(
-                text(doc.title.clone())
-                    .font(TextStyle::new(18.0, 600.0).lh(24.0))
-                    .color(k.c.text_base),
-            )
-            .child(text(meta).font(k.ty.small.mono()).color(k.c.text_faint))
-            .child(
-                Button::new("Open in Browser")
-                    .variant(ButtonVariant::Contrast)
-                    .icon(&ICON_EXTERNAL)
-                    .on_press(move |s: &mut AppState| {
-                        s.queue_open_path(&format!("/api/documents/{doc_id}/content"));
-                    })
-                    .build(k),
-            );
+        #[cfg(target_arch = "wasm32")]
+        {
+            return col()
+                .grow(1.0)
+                .h_full()
+                .center()
+                .gap(8.0)
+                .fill(k.c.bg_base)
+                .child(text(format!("Rendering {} preview…", doc.format.to_uppercase())).font(k.ty.small).color(k.c.text_faint));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let doc_id = doc.id.clone();
+            let size = format_bytes(doc.byte_size);
+            let meta = if size.is_empty() {
+                format!("/{} · {}", doc.slug, doc.format.to_uppercase())
+            } else {
+                format!("/{} · {} · {}", doc.slug, doc.format.to_uppercase(), size)
+            };
+            return col()
+                .grow(1.0)
+                .h_full()
+                .center()
+                .gap(12.0)
+                .padding(32.0)
+                .child(icon(&ICON_GLOBE, 28.0).color(k.c.text_muted))
+                .child(
+                    text(doc.title.clone())
+                        .font(TextStyle::new(18.0, 600.0).lh(24.0))
+                        .color(k.c.text_base),
+                )
+                .child(text(meta).font(k.ty.small.mono()).color(k.c.text_faint))
+                .child(
+                    Button::new("Open in Browser")
+                        .variant(ButtonVariant::Contrast)
+                        .icon(&ICON_EXTERNAL)
+                        .on_press(move |s: &mut AppState| {
+                            s.queue_open_path(&format!("/api/documents/{doc_id}/content"));
+                        })
+                        .build(k),
+                );
+        }
     }
 
     if s.doc_mode == DocMode::Edit {
@@ -933,77 +1045,358 @@ fn pr_row(pr: &PullRequest, k: &Kit) -> El {
 }
 
 fn settings_view(s: &AppState, k: &Kit) -> El {
-    let mut card = col()
+    let mut stack = col().w_full().max_w(640.0).gap(16.0);
+
+    // 1. Account / Connection card
+    #[cfg(target_arch = "wasm32")]
+    {
+        let login = match &s.auth_state {
+            AuthState::Authenticated(u) => format!("@{u}"),
+            _ => "Signed in".to_owned(),
+        };
+        let account_card = col()
+            .w_full()
+            .padding(18.0)
+            .gap(12.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .child(text("Account").font(k.ty.ui_medium).color(k.c.text_base))
+                            .child(text(format!("Signed in via GitHub as {login}")).font(k.ty.small).color(k.c.text_muted)),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .items_center()
+                            .child(
+                                Button::new(if s.dark_mode { "Light Theme" } else { "Dark Theme" })
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut AppState| s.dark_mode = !s.dark_mode)
+                                    .build(k)
+                                    .key("cfg-theme"),
+                            )
+                            .child(
+                                Button::new("Sign Out")
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut AppState| s.sign_out())
+                                    .build(k)
+                                    .key("cfg-signout"),
+                            ),
+                    ),
+            );
+        stack = stack.child(account_card);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut conn_card = col()
+            .w_full()
+            .padding(18.0)
+            .gap(12.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(text("Connection").font(k.ty.ui_medium).color(k.c.text_base))
+            .child(
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .child(text("Server URL").font(k.ty.small).color(k.c.text_muted))
+                    .child(
+                        TextInput::new(&s.server_url)
+                            .placeholder("https://tri.gart.cloud")
+                            .width(None)
+                            .on_edit(|s: &mut AppState| &mut s.server_url)
+                            .build(k)
+                            .w_full()
+                            .key("cfg-url"),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .child(text("API Token").font(k.ty.small).color(k.c.text_muted))
+                    .child(
+                        TextInput::new(&s.token)
+                            .placeholder("tri_…")
+                            .secure()
+                            .width(None)
+                            .on_edit(|s: &mut AppState| &mut s.token)
+                            .on_submit(|s: &mut AppState, _| s.save_settings_and_sync())
+                            .build(k)
+                            .w_full()
+                            .key("cfg-token"),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        Button::new("Save & Sync")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(|s: &mut AppState| s.save_settings_and_sync())
+                            .build(k)
+                            .key("cfg-save"),
+                    )
+                    .child(
+                        Button::new(if s.dark_mode { "Light Theme" } else { "Dark Theme" })
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|s: &mut AppState| s.dark_mode = !s.dark_mode)
+                            .build(k)
+                            .key("cfg-theme"),
+                    ),
+            );
+        if let Some(msg) = &s.status_message {
+            conn_card = conn_card.child(text(msg.clone()).font(k.ty.small).color(k.c.text_faint));
+        }
+        stack = stack.child(conn_card);
+    }
+
+    // 2. Projects & GitHub Sync card
+    let mut proj_header = row()
         .w_full()
-        .max_w(480.0)
-        .padding(20.0)
-        .gap(14.0)
+        .items_center()
+        .justify_between()
+        .child(text("Projects").font(k.ty.ui_medium).color(k.c.text_base));
+    if let Some(app) = &s.github_app
+        && let Some(install_url) = &app.install_url
+    {
+        let url = install_url.clone();
+        proj_header = proj_header.child(
+            Button::new("Install / Manage GitHub App")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .icon(&ICON_EXTERNAL)
+                .on_press(move |s: &mut AppState| s.queue_open_path(&url))
+                .build(k)
+                .key("cfg-gh-install"),
+        );
+    }
+
+    let mut proj_card = col()
+        .w_full()
+        .padding(18.0)
+        .gap(10.0)
         .radius(10.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_weak)
-        .child(text("Connection").font(k.ty.ui_medium).color(k.c.text_base))
-        .child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(text("Server URL").font(k.ty.small).color(k.c.text_muted))
+        .child(proj_header);
+
+    for p in &s.projects {
+        let pid_sync = p.id.clone();
+        let pid_del = p.id.clone();
+        let mut prow = row()
+            .key(format!("set-proj-{}", p.id))
+            .w_full()
+            .py(6.0)
+            .gap(8.0)
+            .items_center()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+            .child(text(p.key.clone()).font(k.ty.small.mono()).color(k.c.text_faint))
+            .child(text(p.name.clone()).font(k.ty.ui).color(k.c.text_base).grow(1.0));
+        if let Some(repo) = &p.github_repo {
+            prow = prow
+                .child(text(repo.clone()).font(k.ty.small.mono()).color(k.c.text_muted))
                 .child(
-                    TextInput::new(&s.server_url)
-                        .placeholder("https://tri.gart.cloud")
-                        .width(None)
-                        .on_edit(|s: &mut AppState| &mut s.server_url)
-                        .build(k)
-                        .w_full()
-                        .key("cfg-url"),
-                ),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(text("API Token").font(k.ty.small).color(k.c.text_muted))
-                .child(
-                    TextInput::new(&s.token)
-                        .placeholder("tri_…")
-                        .secure()
-                        .width(None)
-                        .on_edit(|s: &mut AppState| &mut s.token)
-                        .on_submit(|s: &mut AppState, _| s.save_settings_and_sync())
-                        .build(k)
-                        .w_full()
-                        .key("cfg-token"),
-                ),
-        )
-        .child(
+                    Button::new("Sync GitHub")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.sync_project_github(pid_sync.clone()))
+                        .build(k),
+                );
+        }
+        prow = prow.child(
+            Button::new("Delete")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| s.delete_project(pid_del.clone()))
+                .build(k),
+        );
+        proj_card = proj_card.child(prow);
+    }
+
+    proj_card = proj_card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .pt(4.0)
+            .child(
+                TextInput::new(&s.new_project_key)
+                    .placeholder("KEY")
+                    .width(Some(84.0))
+                    .on_edit(|s: &mut AppState| &mut s.new_project_key)
+                    .build(k)
+                    .key("cfg-proj-key"),
+            )
+            .child(
+                TextInput::new(&s.new_project_name)
+                    .placeholder("Project name")
+                    .width(None)
+                    .on_edit(|s: &mut AppState| &mut s.new_project_name)
+                    .on_submit(|s: &mut AppState, _| s.create_project())
+                    .build(k)
+                    .grow(1.0)
+                    .key("cfg-proj-name"),
+            )
+            .child(
+                Button::new("Create")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.create_project())
+                    .build(k)
+                    .key("cfg-proj-create"),
+            ),
+    );
+    stack = stack.child(proj_card);
+
+    // 3. API Tokens card
+    let mut tok_card = col()
+        .w_full()
+        .padding(18.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .child(text("API Tokens").font(k.ty.ui_medium).color(k.c.text_base));
+
+    if let Some(secret) = &s.created_token_secret {
+        tok_card = tok_card.child(
             row()
+                .w_full()
+                .padding(10.0)
                 .gap(8.0)
+                .radius(6.0)
                 .items_center()
+                .justify_between()
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_base)
+                .child(text(secret.clone()).font(k.ty.small.mono()).color(k.c.text_base).wrap())
                 .child(
-                    Button::new("Save & Sync")
-                        .variant(ButtonVariant::Contrast)
-                        .on_press(|s: &mut AppState| s.save_settings_and_sync())
-                        .build(k)
-                        .key("cfg-save"),
-                )
-                .child(
-                    Button::new(if s.dark_mode { "Light Theme" } else { "Dark Theme" })
+                    Button::new("Dismiss")
                         .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState| s.dark_mode = !s.dark_mode)
-                        .build(k)
-                        .key("cfg-theme"),
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.created_token_secret = None)
+                        .build(k),
                 ),
         );
-
-    if let Some(msg) = &s.status_message {
-        card = card.child(text(msg.clone()).font(k.ty.small).color(k.c.text_faint));
     }
+
+    tok_card = tok_card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                TextInput::new(&s.new_token_name)
+                    .placeholder("Token label (e.g. MacBook CLI)")
+                    .width(None)
+                    .on_edit(|s: &mut AppState| &mut s.new_token_name)
+                    .on_submit(|s: &mut AppState, _| s.create_token())
+                    .build(k)
+                    .grow(1.0)
+                    .key("cfg-tok-name"),
+            )
+            .child(
+                Button::new("Create Token")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut AppState| s.create_token())
+                    .build(k)
+                    .key("cfg-tok-create"),
+            ),
+    );
+
+    for tok in &s.tokens {
+        let tid = tok.id.clone();
+        tok_card = tok_card.child(
+            row()
+                .key(format!("set-tok-{}", tok.id))
+                .w_full()
+                .py(5.0)
+                .gap(8.0)
+                .items_center()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+                .child(text(tok.name.clone()).font(k.ty.ui).color(k.c.text_base).grow(1.0))
+                .child(
+                    Button::new("Revoke")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.revoke_token(tid.clone()))
+                        .build(k),
+                ),
+        );
+    }
+    stack = stack.child(tok_card);
+
+    let mut root = col()
+        .key("settings-scroll")
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_base)
+        .scroll(ScrollSpec { stick_bottom: false });
+    if let Some(banner) = error_banner(s, k) {
+        root = root.child(banner);
+    }
+    root.child(col().w_full().padding(28.0).items_center().child(stack))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn auth_checking_view(k: &Kit) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .fill(k.c.bg_base)
+        .center()
+        .gap(8.0)
+        .child(text("Triathlon").font(TextStyle::new(20.0, 600.0).lh(26.0)).color(k.c.text_base))
+        .child(text("Checking session…").font(k.ty.small).color(k.c.text_faint))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn auth_signin_view(s: &AppState, k: &Kit) -> El {
+    let mut card = col()
+        .w(360.0)
+        .padding(28.0)
+        .gap(14.0)
+        .radius(12.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .items_center()
+        .child(text("Triathlon").font(TextStyle::new(22.0, 600.0).lh(28.0)).color(k.c.text_base))
+        .child(
+            text("Issues, Documents & GitHub PR Reviews")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    if let Some(err) = &s.error {
+        card = card.child(text(err.clone()).font(k.ty.small).color(k.c.text_faint).wrap());
+    }
+    card = card.child(
+        Button::new("Sign in with GitHub")
+            .variant(ButtonVariant::Contrast)
+            .on_press(|s: &mut AppState| s.sign_in_with_github())
+            .build(k)
+            .key("auth-github-btn"),
+    );
 
     col()
         .w_full()
         .h_full()
         .fill(k.c.bg_base)
-        .padding(32.0)
-        .items_center()
+        .center()
         .child(card)
 }
 
@@ -1058,7 +1451,7 @@ fn command_palette_modal(s: &AppState, k: &Kit) -> El {
         .pt(88.0)
         .items_center()
         .fill(Color::srgba_u8(0, 0, 0, 166))
-        .on_press(|s: &mut AppState| s.palette_open = false)
+        .on_press(|s: &mut AppState| s.close_palette())
         .child(box_el)
 }
 
@@ -1166,7 +1559,7 @@ fn new_issue_modal(s: &AppState, k: &Kit) -> El {
                 .child(
                     Button::new("Cancel")
                         .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState| s.new_issue_open = false)
+                        .on_press(|s: &mut AppState| s.close_new_issue())
                         .build(k)
                         .key("ni-cancel"),
                 )

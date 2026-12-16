@@ -16,6 +16,9 @@ fn is_editing_text(s: &AppState) -> bool {
         || s.doc_body_edit.focused
         || s.server_url.focused
         || s.token.focused
+        || s.new_project_key.focused
+        || s.new_project_name.focused
+        || s.new_token_name.focused
         || s.palette_query.focused
         || s.pr_inline_draft.focused
 }
@@ -27,7 +30,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
     }
     if ev.is_command('k') {
         if s.palette_open {
-            s.palette_open = false;
+            s.close_palette();
         } else {
             s.open_palette();
         }
@@ -35,7 +38,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
     }
     if ev.key == Key::Escape {
         if s.palette_open {
-            s.palette_open = false;
+            s.close_palette();
             return true;
         }
         if s.pr_inline_target.is_some() {
@@ -43,7 +46,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
             return true;
         }
         if s.new_issue_open {
-            s.new_issue_open = false;
+            s.close_new_issue();
             return true;
         }
         if s.view == View::Issues && s.selected_issue_id.is_some() {
@@ -64,7 +67,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command(',') {
-        s.view = View::Settings;
+        s.set_view(View::Settings);
         return true;
     }
 
@@ -131,7 +134,11 @@ pub fn start() {
         handle.update(move |s, tx| {
             tx.instant();
             #[cfg(target_arch = "wasm32")]
-            s.set_web_handle(ready_handle.clone());
+            {
+                s.set_web_handle(ready_handle.clone());
+                s.check_auth();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if s.has_credentials() {
                 s.start_sync();
                 s.start_realtime();

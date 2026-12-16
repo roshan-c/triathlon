@@ -8,8 +8,10 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, MessageEvent, RequestCredentials, RequestInit, Response, WebSocket};
 
 use crate::models::{
-    CreateCommentInput, CreateIssueInput, Document, Issue, IssueComment, IssueDetailResponse,
-    MergePrInput, PrDetailResponse, PrInlineCommentInput, SubmitPrReviewInput, SyncResponse,
+    ApiTokenInfo, AuthMeResponse, CreateCommentInput, CreateDocumentInput, CreateIssueInput,
+    CreateProjectInput, CreateTokenInput, CreateTokenResponse, Document, GitHubAppInfoResponse,
+    GitHubSyncBackfillResponse, Issue, IssueComment, IssueDetailResponse, MergePrInput,
+    PrDetailResponse, PrInlineCommentInput, Project, SubmitPrReviewInput, SyncResponse,
     UpdateDocumentInput, UpdateIssueInput,
 };
 
@@ -159,6 +161,113 @@ impl WebClient {
             .await?;
         Ok(())
     }
+
+    pub async fn auth_me(&self) -> Result<AuthMeResponse, String> {
+        self.get_json("/api/auth/me").await
+    }
+
+    pub async fn logout(&self) -> Result<(), String> {
+        let _ = self.fetch_text("POST", "/api/auth/logout", None).await?;
+        Ok(())
+    }
+
+    pub async fn create_project(&self, input: &CreateProjectInput) -> Result<Project, String> {
+        self.send_json("POST", "/api/projects", input).await
+    }
+
+    pub async fn delete_project(&self, id: &str) -> Result<(), String> {
+        let _ = self
+            .fetch_text("DELETE", &format!("/api/projects/{id}"), None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn sync_project_github(&self, id: &str) -> Result<GitHubSyncBackfillResponse, String> {
+        self.send_json("POST", &format!("/api/projects/{id}/github-sync"), &serde_json::json!({}))
+            .await
+    }
+
+    pub async fn github_app_info(&self) -> Result<GitHubAppInfoResponse, String> {
+        self.get_json("/api/github/app").await
+    }
+
+    pub async fn create_document(&self, input: &CreateDocumentInput) -> Result<Document, String> {
+        self.send_json("POST", "/api/documents", input).await
+    }
+
+    pub async fn delete_document(&self, id: &str) -> Result<(), String> {
+        let _ = self
+            .fetch_text("DELETE", &format!("/api/documents/{id}"), None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_issue(&self, id: &str) -> Result<(), String> {
+        let _ = self
+            .fetch_text("DELETE", &format!("/api/issues/{id}"), None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_tokens(&self) -> Result<Vec<ApiTokenInfo>, String> {
+        self.get_json("/api/tokens").await
+    }
+
+    pub async fn create_token(&self, name: &str) -> Result<CreateTokenResponse, String> {
+        let input = CreateTokenInput { name: name.to_owned() };
+        self.send_json("POST", "/api/tokens", &input).await
+    }
+
+    pub async fn revoke_token(&self, id: &str) -> Result<(), String> {
+        let _ = self
+            .fetch_text("DELETE", &format!("/api/tokens/{id}"), None)
+            .await?;
+        Ok(())
+    }
+}
+
+pub fn web_navigate(url: &str) {
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().assign(url);
+    }
+}
+
+pub fn web_call_bridge(fn_name: &str, args: &[wasm_bindgen::JsValue]) {
+    let Some(window) = web_sys::window() else { return };
+    let Ok(func_val) = js_sys::Reflect::get(&window, &wasm_bindgen::JsValue::from_str(fn_name))
+    else {
+        return;
+    };
+    let Ok(func) = func_val.dyn_into::<js_sys::Function>() else {
+        return;
+    };
+    let js_args = js_sys::Array::new();
+    for a in args {
+        js_args.push(a);
+    }
+    let _ = js_sys::Reflect::apply(&func, &window, &js_args);
+}
+
+pub fn web_show_doc_overlay(doc_id: &str, format: &str, allow_scripts: bool) {
+    web_call_bridge(
+        "__triShowDocOverlay",
+        &[
+            wasm_bindgen::JsValue::from_str(doc_id),
+            wasm_bindgen::JsValue::from_str(format),
+            wasm_bindgen::JsValue::from_bool(allow_scripts),
+        ],
+    );
+}
+
+pub fn web_hide_doc_overlay() {
+    web_call_bridge("__triHideDocOverlay", &[]);
+}
+
+pub fn web_trigger_upload(project_id: &str) {
+    web_call_bridge(
+        "__triUploadDoc",
+        &[wasm_bindgen::JsValue::from_str(project_id)],
+    );
 }
 
 pub fn connect_web_ws(

@@ -8,8 +8,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::models::{
-    CreateCommentInput, CreateIssueInput, Document, Issue, IssueComment, IssueDetailResponse,
-    MergePrInput, PrDetailResponse, PrInlineCommentInput, SubmitPrReviewInput, SyncResponse,
+    ApiTokenInfo, AuthMeResponse, CreateCommentInput, CreateDocumentInput, CreateIssueInput,
+    CreateProjectInput, CreateTokenInput, CreateTokenResponse, Document, GitHubAppInfoResponse,
+    GitHubSyncBackfillResponse, Issue, IssueComment, IssueDetailResponse, MergePrInput,
+    PrDetailResponse, PrInlineCommentInput, Project, SubmitPrReviewInput, SyncResponse,
     UpdateDocumentInput, UpdateIssueInput, UserConfig,
 };
 
@@ -302,6 +304,67 @@ impl ApiClient {
             return Err(format!("HTTP {status}: {}", summarize(&text)));
         }
         Ok(())
+    }
+
+    fn delete_empty(&self, path: &str) -> Result<(), String> {
+        let mut resp = self
+            .agent()
+            .delete(&self.url(path))
+            .header("Accept", "application/json")
+            .header("Authorization", &self.auth_header())
+            .call()
+            .map_err(|e| format!("Request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(format!("HTTP {status}: {}", summarize(&text)));
+        }
+        Ok(())
+    }
+
+    pub fn auth_me(&self) -> Result<AuthMeResponse, String> {
+        self.get_json("/api/auth/me")
+    }
+
+    pub fn create_project(&self, input: &CreateProjectInput) -> Result<Project, String> {
+        self.send_json("POST", "/api/projects", input)
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<(), String> {
+        self.delete_empty(&format!("/api/projects/{id}"))
+    }
+
+    pub fn sync_project_github(&self, id: &str) -> Result<GitHubSyncBackfillResponse, String> {
+        self.send_json("POST", &format!("/api/projects/{id}/github-sync"), &serde_json::json!({}))
+    }
+
+    pub fn github_app_info(&self) -> Result<GitHubAppInfoResponse, String> {
+        self.get_json("/api/github/app")
+    }
+
+    pub fn create_document(&self, input: &CreateDocumentInput) -> Result<Document, String> {
+        self.send_json("POST", "/api/documents", input)
+    }
+
+    pub fn delete_document(&self, id: &str) -> Result<(), String> {
+        self.delete_empty(&format!("/api/documents/{id}"))
+    }
+
+    pub fn delete_issue(&self, id: &str) -> Result<(), String> {
+        self.delete_empty(&format!("/api/issues/{id}"))
+    }
+
+    pub fn list_tokens(&self) -> Result<Vec<ApiTokenInfo>, String> {
+        self.get_json("/api/tokens")
+    }
+
+    pub fn create_token(&self, name: &str) -> Result<CreateTokenResponse, String> {
+        let input = CreateTokenInput { name: name.to_owned() };
+        self.send_json("POST", "/api/tokens", &input)
+    }
+
+    pub fn revoke_token(&self, id: &str) -> Result<(), String> {
+        self.delete_empty(&format!("/api/tokens/{id}"))
     }
 }
 

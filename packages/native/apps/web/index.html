@@ -3,7 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <title>Triathlon (Rune)</title>
+    <title>Triathlon</title>
+    <link rel="icon" type="image/png" href="/icon-192.png" />
     <style>
       html,
       body {
@@ -20,6 +21,60 @@
         position: fixed;
         inset: 0;
         display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        background: #070709;
+        z-index: 50;
+      }
+      .tri-title {
+        font-size: 16px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        color: #ededf0;
+      }
+      .tri-bar-track {
+        width: 220px;
+        height: 3px;
+        background: #1a1b20;
+        border-radius: 999px;
+        overflow: hidden;
+      }
+      .tri-bar-fill {
+        width: 0%;
+        height: 100%;
+        background: #ededf0;
+        border-radius: 999px;
+        transition: width 120ms ease-out;
+      }
+      .tri-status {
+        font-size: 12px;
+        color: #7c7e88;
+        font-variant-numeric: tabular-nums;
+      }
+      #tri-doc-overlay {
+        display: none;
+        position: fixed;
+        left: 472px;
+        top: 60px;
+        right: 8px;
+        bottom: 8px;
+        z-index: 20;
+        background: #0b0b0e;
+        border-radius: 0 0 8px 0;
+        overflow: hidden;
+      }
+      #tri-doc-overlay iframe {
+        width: 100%;
+        height: 100%;
+        border: 0;
+        background: #ffffff;
+      }
+      #tri-doc-overlay .tri-doc-msg {
+        width: 100%;
+        height: 100%;
+        display: flex;
         align-items: center;
         justify-content: center;
         font-size: 13px;
@@ -28,18 +83,208 @@
     </style>
   </head>
   <body>
-    <div id="loading">Loading Triathlon Rune…</div>
+    <div id="loading">
+      <div class="tri-title">Triathlon</div>
+      <div class="tri-bar-track"><div class="tri-bar-fill" id="bar"></div></div>
+      <div class="tri-status" id="status">Loading Rune…</div>
+    </div>
+
+    <div id="tri-doc-overlay"></div>
+
+    <script>
+      // ── Sandboxed HTML / MHTML Document Overlay Bridge ─────────────────────
+      let overlaySeq = 0;
+
+      function decodeQuotedPrintable(input) {
+        const cleaned = input.replace(/=\r?\n/g, "");
+        const bytes = [];
+        for (let i = 0; i < cleaned.length; i++) {
+          if (cleaned[i] === "=" && i + 2 < cleaned.length && /^[0-9a-fA-F]{2}$/.test(cleaned.slice(i + 1, i + 3))) {
+            bytes.push(parseInt(cleaned.slice(i + 1, i + 3), 16));
+            i += 2;
+          } else {
+            bytes.push(cleaned.charCodeAt(i) & 0xff);
+          }
+        }
+        return new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
+      }
+
+      function parseMhtml(raw) {
+        const sepIdx = raw.search(/\r?\n\r?\n/);
+        if (sepIdx < 0) return raw;
+        const head = raw.slice(0, sepIdx);
+        const bMatch = head.match(/boundary=(?:"([^"]+)"|([^\s;]+))/i);
+        if (!bMatch) return raw;
+        const boundary = bMatch[1] || bMatch[2];
+        const parts = raw.split("--" + boundary).slice(1);
+        let rootHtml = null;
+        const resources = new Map();
+
+        for (const part of parts) {
+          if (part.startsWith("--")) break;
+          const trimmed = part.replace(/^\r?\n/, "");
+          const pSep = trimmed.search(/\r?\n\r?\n/);
+          if (pSep < 0) continue;
+          const pHead = trimmed.slice(0, pSep).replace(/\r?\n[ \t]+/g, " ");
+          const pBody = trimmed.slice(pSep).replace(/^\r?\n\r?\n/, "").replace(/\r?\n$/, "");
+          const headers = {};
+          for (const line of pHead.split(/\r?\n/)) {
+            const c = line.indexOf(":");
+            if (c > 0) headers[line.slice(0, c).trim().toLowerCase()] = line.slice(c + 1).trim();
+          }
+          const ct = (headers["content-type"] || "application/octet-stream").split(";")[0].trim().toLowerCase();
+          const cte = (headers["content-transfer-encoding"] || "").toLowerCase();
+          const loc = headers["content-location"] || "";
+          const cid = (headers["content-id"] || "").replace(/^<|>$/g, "");
+
+          if (!rootHtml && ct === "text/html") {
+            if (cte === "quoted-printable") rootHtml = decodeQuotedPrintable(pBody);
+            else if (cte === "base64") rootHtml = atob(pBody.replace(/\s+/g, ""));
+            else rootHtml = pBody;
+          } else {
+            let dataUrl;
+            if (cte === "base64") {
+              dataUrl = `data:${ct};base64,${pBody.replace(/\s+/g, "")}`;
+            } else {
+              const decoded = cte === "quoted-printable" ? decodeQuotedPrintable(pBody) : pBody;
+              dataUrl = `data:${ct};charset=utf-8,${encodeURIComponent(decoded)}`;
+            }
+            if (loc) resources.set(loc, dataUrl);
+            if (cid) resources.set("cid:" + cid, dataUrl);
+          }
+        }
+
+        if (!rootHtml) return raw;
+        let out = rootHtml;
+        for (const [key, dataUrl] of resources.entries()) {
+          if (key.length < 3) continue;
+          out = out.split(key).join(dataUrl);
+        }
+        return out;
+      }
+
+      function injectCsp(html, allowScripts) {
+        const csp = allowScripts
+          ? "default-src 'none'; img-src data: blob:; style-src 'unsafe-inline' data: blob:; font-src data: blob:; media-src data: blob:; script-src 'unsafe-inline' 'unsafe-eval';"
+          : "default-src 'none'; img-src data: blob:; style-src 'unsafe-inline' data: blob:; font-src data: blob:; media-src data: blob:;";
+        const meta = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
+        if (/<head[^>]*>/i.test(html)) {
+          return html.replace(/<head[^>]*>/i, (m) => m + meta);
+        }
+        return `<!doctype html><html><head>${meta}</head><body>${html}</body></html>`;
+      }
+
+      window.__triHideDocOverlay = function () {
+        overlaySeq++;
+        const el = document.getElementById("tri-doc-overlay");
+        if (!el) return;
+        el.style.display = "none";
+        el.innerHTML = "";
+      };
+
+      window.__triShowDocOverlay = async function (docId, format, allowScripts) {
+        const seq = ++overlaySeq;
+        const el = document.getElementById("tri-doc-overlay");
+        if (!el) return;
+        el.style.display = "block";
+        el.innerHTML = '<div class="tri-doc-msg">Loading document…</div>';
+        try {
+          const resp = await fetch(`/api/documents/${encodeURIComponent(docId)}/content`, {
+            credentials: "same-origin",
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const raw = await resp.text();
+          if (seq !== overlaySeq) return;
+          const html = format === "mhtml" ? parseMhtml(raw) : raw;
+          const safeHtml = injectCsp(html, Boolean(allowScripts));
+          const iframe = document.createElement("iframe");
+          iframe.setAttribute("sandbox", allowScripts ? "allow-scripts" : "");
+          iframe.setAttribute("referrerpolicy", "no-referrer");
+          iframe.srcdoc = safeHtml;
+          el.innerHTML = "";
+          el.appendChild(iframe);
+        } catch (err) {
+          if (seq !== overlaySeq) return;
+          el.innerHTML = `<div class="tri-doc-msg">Failed to load document: ${String(err)}</div>`;
+        }
+      };
+
+      window.__triUploadDoc = function (projectId) {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = ".html,.htm,.mhtml,.mht,.md,.markdown";
+        input.multiple = true;
+        input.onchange = async () => {
+          const files = Array.from(input.files || []);
+          for (const file of files) {
+            const fd = new FormData();
+            fd.append("projectId", projectId);
+            fd.append("file", file);
+            try {
+              await fetch("/api/documents/upload", {
+                method: "POST",
+                credentials: "same-origin",
+                body: fd,
+              });
+            } catch (err) {
+              console.error("Upload failed:", err);
+            }
+          }
+        };
+        input.click();
+      };
+    </script>
+
     <script type="module">
       import init from "./triathlon_web.js";
-      init()
-        .then(() => {
-          const el = document.getElementById("loading");
-          if (el) el.remove();
-        })
-        .catch((err) => {
-          const el = document.getElementById("loading");
-          if (el) el.textContent = "Failed to load Rune WASM: " + String(err);
-        });
+
+      const bar = document.getElementById("bar");
+      const status = document.getElementById("status");
+      const loading = document.getElementById("loading");
+
+      async function boot() {
+        try {
+          const resp = await fetch("./triathlon_web_bg.wasm");
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const total = Number(resp.headers.get("content-length") || 0);
+          let bytes;
+          if (resp.body && total > 0) {
+            const reader = resp.body.getReader();
+            const chunks = [];
+            let received = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              chunks.push(value);
+              received += value.byteLength;
+              const pct = Math.min(100, Math.round((received / total) * 100));
+              if (bar) bar.style.width = `${pct}%`;
+              if (status) {
+                const mb = (received / (1024 * 1024)).toFixed(1);
+                const totalMb = (total / (1024 * 1024)).toFixed(1);
+                status.textContent = `Downloading engine… ${mb} / ${totalMb} MB (${pct}%)`;
+              }
+            }
+            bytes = new Uint8Array(received);
+            let offset = 0;
+            for (const c of chunks) {
+              bytes.set(c, offset);
+              offset += c.byteLength;
+            }
+          } else {
+            if (status) status.textContent = "Downloading engine…";
+            bytes = new Uint8Array(await resp.arrayBuffer());
+          }
+          if (bar) bar.style.width = "100%";
+          if (status) status.textContent = "Starting Rune…";
+          await init({ module_or_path: bytes });
+          if (loading) loading.remove();
+        } catch (err) {
+          if (status) status.textContent = "Failed to load Rune WASM: " + String(err);
+        }
+      }
+
+      boot();
     </script>
   </body>
 </html>

@@ -16,6 +16,9 @@
     "**/dist/**",
     ".cf/**",
     ".wrangler/**",
+    ".triathlon/**",
+    "packages/native/**",
+    "packages/web/public/rune/**",
     "node_modules/**"
   ]
 }

@@ -21,16 +21,27 @@ use rune_kit::shell::PaneState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::api::{ApiClient, load_cache, load_config, save_config};
 use crate::models::{
-    CreateIssueInput, Document, Issue, IssueComment, IssueDetailResponse, PRIORITIES,
-    PrDetailResponse, PrInlineCommentInput, Project, PullRequest, STATUSES, SyncResponse,
-    UpdateDocumentInput, UpdateIssueInput,
+    ApiTokenInfo, AuthMeResponse, CreateDocumentInput, CreateIssueInput, CreateProjectInput,
+    CreateTokenResponse, Document, GitHubAppInfoResponse, GitHubSyncBackfillResponse, Issue,
+    IssueComment, IssueDetailResponse, PRIORITIES, PrDetailResponse, PrInlineCommentInput, Project,
+    PullRequest, STATUSES, SyncResponse, UpdateDocumentInput, UpdateIssueInput,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::models::UserConfig;
 #[cfg(target_arch = "wasm32")]
-use crate::web_api::{WebClient, connect_web_ws};
+use crate::web_api::{
+    WebClient, connect_web_ws, web_hide_doc_overlay, web_navigate, web_show_doc_overlay,
+    web_trigger_upload,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::ws::spawn_ws_loop;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AuthState {
+    Checking,
+    Authenticated(String),
+    Unauthenticated,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
@@ -66,14 +77,26 @@ pub struct PaletteEntry {
 }
 
 pub enum ApiEvent {
+    AuthChecked(Result<AuthMeResponse, String>),
+    LoggedOut,
     SyncLoaded(Result<SyncResponse, String>),
     WsStatus(bool),
     WsDelta,
+    ProjectCreated(Result<Project, String>),
+    ProjectDeleted(String, Result<(), String>),
+    ProjectGitHubSynced(Result<GitHubSyncBackfillResponse, String>),
+    GitHubAppLoaded(Result<GitHubAppInfoResponse, String>),
+    TokensLoaded(Result<Vec<ApiTokenInfo>, String>),
+    TokenCreated(Result<CreateTokenResponse, String>),
+    TokenRevoked(String, Result<(), String>),
     IssueDetailLoaded(String, Result<IssueDetailResponse, String>),
     IssueCreated(Result<Issue, String>),
     IssueUpdated(Result<Issue, String>),
+    IssueDeleted(String, Result<(), String>),
     CommentAdded(String, Result<IssueComment, String>),
+    DocumentCreated(Result<Document, String>),
     DocumentUpdated(Result<Document, String>),
+    DocumentDeleted(String, Result<(), String>),
     DocumentUploaded(Result<Document, String>),
     PrDetailLoaded(String, Result<PrDetailResponse, String>),
     PrReviewed(String, String, Result<(), String>),
@@ -85,6 +108,7 @@ pub struct AppState {
     pub sidebar: PaneState,
     pub view: View,
     pub dark_mode: bool,
+    pub auth_state: AuthState,
 
     // Connection / config
     pub server_url: TextEdit,
@@ -94,6 +118,14 @@ pub struct AppState {
     pub status_message: Option<String>,
     pub error: Option<String>,
     pub pending_open_url: Option<String>,
+
+    // Settings: projects, GitHub App, API tokens
+    pub new_project_key: TextEdit,
+    pub new_project_name: TextEdit,
+    pub github_app: Option<GitHubAppInfoResponse>,
+    pub tokens: Vec<ApiTokenInfo>,
+    pub new_token_name: TextEdit,
+    pub created_token_secret: Option<String>,
 
     // Workspace data
     pub projects: Vec<Project>,
@@ -127,6 +159,7 @@ pub struct AppState {
     pub doc_mode: DocMode,
     pub doc_title_edit: TextEdit,
     pub doc_body_edit: TextEdit,
+    pub doc_allow_scripts: bool,
     pub uploading_doc: bool,
 
     // Pull Requests view state
@@ -170,10 +203,21 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         let (initial_url, initial_token) = (String::new(), String::new());
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let auth_state = if initial_token.trim().is_empty() {
+            AuthState::Unauthenticated
+        } else {
+            AuthState::Authenticated("token".to_owned())
+        };
+        #[cfg(target_arch = "wasm32")]
+        let auth_state = AuthState::Checking;
+
+        #[allow(unused_mut)]
         let mut state = Self {
             sidebar: PaneState::new(224.0).range(176.0, 320.0),
             view: initial_view,
             dark_mode: true,
+            auth_state,
             server_url: TextEdit::new(initial_url),
             token: TextEdit::new(initial_token),
             syncing: false,
@@ -181,6 +225,12 @@ impl AppState {
             status_message: None,
             error: None,
             pending_open_url: None,
+            new_project_key: TextEdit::new(""),
+            new_project_name: TextEdit::new(""),
+            github_app: None,
+            tokens: Vec::new(),
+            new_token_name: TextEdit::new(""),
+            created_token_secret: None,
             projects: Vec::new(),
             issues: Vec::new(),
             documents: Vec::new(),
@@ -204,6 +254,7 @@ impl AppState {
             doc_mode: DocMode::Preview,
             doc_title_edit: TextEdit::new(""),
             doc_body_edit: TextEdit::new(""),
+            doc_allow_scripts: false,
             uploading_doc: false,
             selected_pr_id: None,
             pr_detail: None,
@@ -327,6 +378,283 @@ impl AppState {
         }
     }
 
+    pub fn check_auth(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.auth_state = AuthState::Checking;
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::AuthChecked(client.auth_me().await) });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.has_credentials() {
+            self.start_sync();
+            self.start_realtime();
+        }
+    }
+
+    pub fn sign_in_with_github(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        web_navigate("/api/auth/github/start");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.view = View::Settings;
+        }
+    }
+
+    pub fn sign_out(&mut self) {
+        self.hide_doc_overlay();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let _ = client.logout().await;
+                ApiEvent::LoggedOut
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.token = TextEdit::new("");
+            self.auth_state = AuthState::Unauthenticated;
+            self.view = View::Settings;
+        }
+    }
+
+    pub fn set_view(&mut self, view: View) {
+        self.view = view;
+        if view == View::Settings {
+            self.load_settings_data();
+        }
+        self.sync_doc_overlay();
+    }
+
+    pub fn load_settings_data(&mut self) {
+        if !self.has_credentials() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.spawn(|client| ApiEvent::GitHubAppLoaded(client.github_app_info()));
+            self.spawn(|client| ApiEvent::TokensLoaded(client.list_tokens()));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let c1 = self.web_client();
+            self.spawn_web(async move { ApiEvent::GitHubAppLoaded(c1.github_app_info().await) });
+            let c2 = self.web_client();
+            self.spawn_web(async move { ApiEvent::TokensLoaded(c2.list_tokens().await) });
+        }
+    }
+
+    pub fn create_project(&mut self) {
+        let key = self.new_project_key.text.trim().to_uppercase();
+        let name = self.new_project_name.text.trim().to_owned();
+        if key.len() < 2 || name.is_empty() {
+            self.error = Some("Project key (2+ chars) and name are required.".to_owned());
+            return;
+        }
+        let input = CreateProjectInput {
+            key,
+            name,
+            github_repo: None,
+            github_installation_id: None,
+        };
+        self.new_project_key = TextEdit::new("");
+        self.new_project_name = TextEdit::new("");
+        self.status_message = Some("Creating project…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| ApiEvent::ProjectCreated(client.create_project(&input)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::ProjectCreated(client.create_project(&input).await) });
+        }
+    }
+
+    pub fn delete_project(&mut self, id: String) {
+        self.status_message = Some("Deleting project…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| {
+            let res = client.delete_project(&id);
+            ApiEvent::ProjectDeleted(id, res)
+        });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.delete_project(&id).await;
+                ApiEvent::ProjectDeleted(id, res)
+            });
+        }
+    }
+
+    pub fn sync_project_github(&mut self, id: String) {
+        self.status_message = Some("Syncing GitHub PRs & Issues…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| ApiEvent::ProjectGitHubSynced(client.sync_project_github(&id)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                ApiEvent::ProjectGitHubSynced(client.sync_project_github(&id).await)
+            });
+        }
+    }
+
+    pub fn create_token(&mut self) {
+        let name = self.new_token_name.text.trim().to_owned();
+        let name = if name.is_empty() {
+            "Personal Token".to_owned()
+        } else {
+            name
+        };
+        self.new_token_name = TextEdit::new("");
+        self.created_token_secret = None;
+        self.status_message = Some("Creating API token…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| ApiEvent::TokenCreated(client.create_token(&name)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::TokenCreated(client.create_token(&name).await) });
+        }
+    }
+
+    pub fn revoke_token(&mut self, id: String) {
+        self.status_message = Some("Revoking token…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| {
+            let res = client.revoke_token(&id);
+            ApiEvent::TokenRevoked(id, res)
+        });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.revoke_token(&id).await;
+                ApiEvent::TokenRevoked(id, res)
+            });
+        }
+    }
+
+    pub fn delete_selected_issue(&mut self) {
+        let Some(id) = self.selected_issue_id.clone() else {
+            return;
+        };
+        self.status_message = Some("Deleting issue…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| {
+            let res = client.delete_issue(&id);
+            ApiEvent::IssueDeleted(id, res)
+        });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.delete_issue(&id).await;
+                ApiEvent::IssueDeleted(id, res)
+            });
+        }
+    }
+
+    pub fn create_new_document(&mut self) {
+        let Some(project_id) = self
+            .active_project_id
+            .clone()
+            .or_else(|| self.projects.first().map(|p| p.id.clone()))
+        else {
+            self.error = Some("Create or sync a project first.".to_owned());
+            return;
+        };
+        let n = self.documents.len() + 1;
+        let input = CreateDocumentInput {
+            project_id,
+            title: format!("Untitled Doc {n}"),
+            body_md: "# Untitled\n\n".to_owned(),
+        };
+        self.status_message = Some("Creating document…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| ApiEvent::DocumentCreated(client.create_document(&input)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                ApiEvent::DocumentCreated(client.create_document(&input).await)
+            });
+        }
+    }
+
+    pub fn delete_selected_document(&mut self) {
+        let Some(id) = self.selected_doc_id.clone() else {
+            return;
+        };
+        self.hide_doc_overlay();
+        self.status_message = Some("Deleting document…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| {
+            let res = client.delete_document(&id);
+            ApiEvent::DocumentDeleted(id, res)
+        });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.delete_document(&id).await;
+                ApiEvent::DocumentDeleted(id, res)
+            });
+        }
+    }
+
+    pub fn toggle_doc_scripts(&mut self) {
+        self.doc_allow_scripts = !self.doc_allow_scripts;
+        self.sync_doc_overlay();
+    }
+
+    pub fn trigger_web_upload(&mut self) {
+        let Some(project_id) = self
+            .active_project_id
+            .clone()
+            .or_else(|| self.projects.first().map(|p| p.id.clone()))
+        else {
+            self.error = Some("Create or sync a project first.".to_owned());
+            return;
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            web_trigger_upload(&project_id);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = project_id;
+            self.status_message = Some("Drag & drop .html, .mhtml, or .md files onto the window.".to_owned());
+        }
+    }
+
+    pub fn hide_doc_overlay(&self) {
+        #[cfg(target_arch = "wasm32")]
+        web_hide_doc_overlay();
+    }
+
+    pub fn sync_doc_overlay(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let modal_open = self.palette_open || self.new_issue_open || self.pr_inline_target.is_some();
+            if !modal_open
+                && self.view == View::Documents
+                && matches!(self.auth_state, AuthState::Authenticated(_))
+                && let Some(doc_id) = &self.selected_doc_id
+                && let Some(doc) = self.documents.iter().find(|d| &d.id == doc_id)
+                && matches!(
+                    doc.format.to_ascii_lowercase().as_str(),
+                    "html" | "htm" | "mhtml" | "mht"
+                )
+            {
+                web_show_doc_overlay(&doc.id, &doc.format, self.doc_allow_scripts);
+                return;
+            }
+            web_hide_doc_overlay();
+        }
+    }
+
     pub fn start_sync(&mut self) {
         if !self.has_credentials() {
             self.view = View::Settings;
@@ -399,6 +727,12 @@ impl AppState {
         self.palette_query = TextEdit::new("");
         self.palette_query.focused = true;
         self.palette_open = true;
+        self.sync_doc_overlay();
+    }
+
+    pub fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.sync_doc_overlay();
     }
 
     pub fn palette_entries(&self) -> Vec<PaletteEntry> {
@@ -484,7 +818,7 @@ impl AppState {
         self.palette_open = false;
         match action {
             PaletteAction::SwitchView(v) => {
-                self.view = v;
+                self.set_view(v);
                 if v == View::Issues {
                     self.selected_issue_id = None;
                 }
@@ -493,18 +827,24 @@ impl AppState {
                 }
             }
             PaletteAction::NewIssue => self.open_new_issue(),
-            PaletteAction::SyncNow => self.start_sync(),
-            PaletteAction::ToggleTheme => self.dark_mode = !self.dark_mode,
+            PaletteAction::SyncNow => {
+                self.start_sync();
+                self.sync_doc_overlay();
+            }
+            PaletteAction::ToggleTheme => {
+                self.dark_mode = !self.dark_mode;
+                self.sync_doc_overlay();
+            }
             PaletteAction::OpenIssue(id) => {
-                self.view = View::Issues;
+                self.set_view(View::Issues);
                 self.open_issue(id);
             }
             PaletteAction::OpenDoc(id) => {
-                self.view = View::Documents;
+                self.set_view(View::Documents);
                 self.open_document(id);
             }
             PaletteAction::OpenPr(id) => {
-                self.view = View::Prs;
+                self.set_view(View::Prs);
                 self.open_pr(id);
             }
         }
@@ -653,6 +993,12 @@ impl AppState {
         self.new_issue_status = "todo".to_owned();
         self.new_issue_priority = "medium".to_owned();
         self.new_issue_open = true;
+        self.sync_doc_overlay();
+    }
+
+    pub fn close_new_issue(&mut self) {
+        self.new_issue_open = false;
+        self.sync_doc_overlay();
     }
 
     pub fn submit_new_issue(&mut self) {
@@ -676,6 +1022,7 @@ impl AppState {
             priority: self.new_issue_priority.clone(),
         };
         self.new_issue_open = false;
+        self.sync_doc_overlay();
         #[cfg(not(target_arch = "wasm32"))]
         self.spawn(move |client| ApiEvent::IssueCreated(client.create_issue(&input)));
         #[cfg(target_arch = "wasm32")]
@@ -688,10 +1035,12 @@ impl AppState {
     pub fn open_document(&mut self, id: String) {
         self.selected_doc_id = Some(id.clone());
         self.doc_mode = DocMode::Preview;
+        self.doc_allow_scripts = false;
         if let Some(doc) = self.documents.iter().find(|d| d.id == id) {
             self.doc_title_edit = TextEdit::new(doc.title.clone());
             self.doc_body_edit = TextEdit::new(doc.body_md.clone());
         }
+        self.sync_doc_overlay();
     }
 
     pub fn save_document(&mut self) {
@@ -903,11 +1252,15 @@ impl AppState {
     }
 
     pub fn queue_open_path(&mut self, path_suffix: &str) {
-        let base = self.server_url.text.trim().trim_end_matches('/');
-        let url = if base.is_empty() {
+        let url = if path_suffix.starts_with("http://") || path_suffix.starts_with("https://") {
             path_suffix.to_owned()
         } else {
-            format!("{base}{path_suffix}")
+            let base = self.server_url.text.trim().trim_end_matches('/');
+            if base.is_empty() {
+                path_suffix.to_owned()
+            } else {
+                format!("{base}{path_suffix}")
+            }
         };
         #[cfg(target_arch = "wasm32")]
         {
@@ -934,6 +1287,121 @@ impl AppState {
 
     pub fn apply_event(&mut self, event: ApiEvent) {
         match event {
+                ApiEvent::AuthChecked(Ok(auth)) => {
+                    if auth.authenticated {
+                        self.auth_state = AuthState::Authenticated(
+                            auth.login.unwrap_or_else(|| "user".to_owned()),
+                        );
+                        self.error = None;
+                        self.start_sync();
+                        self.start_realtime();
+                        self.load_settings_data();
+                    } else {
+                        self.auth_state = AuthState::Unauthenticated;
+                        self.hide_doc_overlay();
+                    }
+                }
+                ApiEvent::AuthChecked(Err(err)) => {
+                    self.auth_state = AuthState::Unauthenticated;
+                    self.error = Some(err);
+                    self.hide_doc_overlay();
+                }
+                ApiEvent::LoggedOut => {
+                    self.auth_state = AuthState::Unauthenticated;
+                    self.projects.clear();
+                    self.issues.clear();
+                    self.documents.clear();
+                    self.pull_requests.clear();
+                    self.tokens.clear();
+                    self.selected_issue_id = None;
+                    self.selected_doc_id = None;
+                    self.selected_pr_id = None;
+                    self.ws_connected = false;
+                    self.hide_doc_overlay();
+                }
+                ApiEvent::ProjectCreated(Ok(project)) => {
+                    self.status_message = Some(format!("Created project {}", project.key));
+                    self.projects.push(project);
+                }
+                ApiEvent::ProjectCreated(Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::ProjectDeleted(id, Ok(())) => {
+                    self.projects.retain(|p| p.id != id);
+                    if self.active_project_id.as_deref() == Some(id.as_str()) {
+                        self.active_project_id = None;
+                    }
+                    self.status_message = Some("Project deleted".to_owned());
+                    self.start_sync();
+                }
+                ApiEvent::ProjectDeleted(_, Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::ProjectGitHubSynced(Ok(res)) => {
+                    self.status_message = Some(format!(
+                        "Synced {} PRs & {} issues from GitHub",
+                        res.synced_prs, res.synced_issues
+                    ));
+                    self.start_sync();
+                }
+                ApiEvent::ProjectGitHubSynced(Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::GitHubAppLoaded(Ok(info)) => {
+                    self.github_app = Some(info);
+                }
+                ApiEvent::GitHubAppLoaded(Err(_)) => {}
+                ApiEvent::TokensLoaded(Ok(tokens)) => {
+                    self.tokens = tokens;
+                }
+                ApiEvent::TokensLoaded(Err(_)) => {}
+                ApiEvent::TokenCreated(Ok(created)) => {
+                    self.created_token_secret = Some(created.token.clone());
+                    self.tokens.insert(0, created.info);
+                    self.status_message = Some("API token created — copy it now".to_owned());
+                }
+                ApiEvent::TokenCreated(Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::TokenRevoked(id, Ok(())) => {
+                    self.tokens.retain(|t| t.id != id);
+                    self.status_message = Some("API token revoked".to_owned());
+                }
+                ApiEvent::TokenRevoked(_, Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::IssueDeleted(id, Ok(())) => {
+                    self.issues.retain(|i| i.id != id);
+                    if self.selected_issue_id.as_deref() == Some(id.as_str()) {
+                        self.selected_issue_id = None;
+                    }
+                    self.status_message = Some("Issue deleted".to_owned());
+                }
+                ApiEvent::IssueDeleted(_, Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::DocumentCreated(Ok(doc)) => {
+                    let id = doc.id.clone();
+                    self.documents.insert(0, doc);
+                    self.set_view(View::Documents);
+                    self.open_document(id);
+                    self.doc_mode = DocMode::Edit;
+                    self.status_message = Some("Document created".to_owned());
+                }
+                ApiEvent::DocumentCreated(Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::DocumentDeleted(id, Ok(())) => {
+                    self.documents.retain(|d| d.id != id);
+                    if self.selected_doc_id.as_deref() == Some(id.as_str()) {
+                        self.selected_doc_id = None;
+                    }
+                    self.sync_doc_overlay();
+                    self.status_message = Some("Document deleted".to_owned());
+                }
+                ApiEvent::DocumentDeleted(_, Err(err)) => {
+                    self.error = Some(err);
+                }
                 ApiEvent::WsStatus(connected) => {
                     self.ws_connected = connected;
                 }
@@ -1138,6 +1606,7 @@ impl AppState {
 
     pub fn apply_demo_scene(&mut self) {
         self.view = View::Issues;
+        self.auth_state = AuthState::Authenticated("roshan-c".to_owned());
         self.error = None;
         self.syncing = false;
         self.ws_connected = true;
