@@ -244,7 +244,7 @@
 
       async function boot() {
         try {
-          const resp = await fetch("./triathlon_web_bg.wasm");
+          const resp = await fetch("./triathlon_web_bg.wasm?v=869606a9");
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const total = Number(resp.headers.get("content-length") || 0);
           let bytes;

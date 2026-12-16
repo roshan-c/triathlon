@@ -397,12 +397,20 @@ export const createApp = () => {
     }
 
     const headers = new Headers();
+    const versioned = c.req.query("v") !== undefined;
 
     headers.set("Content-Type", "application/wasm");
-    headers.set("Cache-Control", "public, max-age=3600");
+    headers.set("Content-Length", String(object.size));
+    headers.set("ETag", object.httpEtag);
+    headers.set(
+      "Cache-Control",
+      versioned ? "public, max-age=31536000, immutable" : "public, max-age=0, must-revalidate",
+    );
 
     return new Response(object.body, { status: 200, headers });
   });
+
+  app.get("/api/auth/github/start", (c) => c.redirect("/api/auth/github/login", 302));
 
   app.get("/api/auth/me", (c) => {
     const auth = c.get("auth");

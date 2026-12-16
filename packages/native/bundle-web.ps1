@@ -28,7 +28,10 @@ if (Get-Command wasm-opt -ErrorAction SilentlyContinue) {
   wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext -o $BgWasm $BgWasm
 }
 
-Copy-Item -Force (Join-Path $PSScriptRoot "apps\web\index.html") (Join-Path $OutDir "index.html")
+$WasmHash = (Get-FileHash -Algorithm SHA256 $BgWasm).Hash.Substring(0, 8).ToLower()
+$IndexSrc = Get-Content -Raw (Join-Path $PSScriptRoot "apps\web\index.html")
+$IndexOut = $IndexSrc -replace 'triathlon_web_bg\.wasm(\?v=[a-zA-Z0-9_-]+)?', "triathlon_web_bg.wasm?v=$WasmHash"
+Set-Content -NoNewline -Path (Join-Path $OutDir "index.html") -Value $IndexOut
 
 Write-Host "Built Rune web bundle in $OutDir"
 Get-ChildItem $OutDir | Format-Table Name, Length

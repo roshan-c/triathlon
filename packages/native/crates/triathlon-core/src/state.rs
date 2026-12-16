@@ -394,7 +394,7 @@ impl AppState {
 
     pub fn sign_in_with_github(&mut self) {
         #[cfg(target_arch = "wasm32")]
-        web_navigate("/api/auth/github/start");
+        web_navigate("/api/auth/github/login");
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.view = View::Settings;
