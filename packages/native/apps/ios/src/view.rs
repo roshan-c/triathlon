@@ -27,11 +27,25 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         View::Settings => settings_tab(s, &k),
     };
 
-    let mut page = col().w_full().h_full().fill(k.c.bg_base).child(header);
+    let mut page = col()
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(k.c.bg_base)
+        .child(header);
     if let Some(banner) = error_banner(s, &k) {
         page = page.child(banner);
     }
-    page = page.child(col().w_full().grow(1.0).shrink().child(body));
+    page = page.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .min_w(0.0)
+            .child(body),
+    );
 
     if kb > 0.0 {
         page = page.child(el().w_full().h(kb));
@@ -109,7 +123,14 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
     }
 
     bar = bar
-        .child(text(title).font(heading_style).color(k.c.text_base).grow(1.0))
+        .child(
+            text(title)
+                .font(heading_style)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate_fade(),
+        )
         .child(el().size(6.0, 6.0).radius(3.0).fill(if s.ws_connected {
             theme::status_color("done")
         } else {
@@ -542,7 +563,10 @@ fn documents_tab(s: &AppState, k: &Kit) -> El {
     let mut list = col()
         .key("ios-docs-list")
         .w_full()
-        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .shrink()
         .scroll(ScrollSpec { stick_bottom: false });
 
     if docs.is_empty() {
@@ -571,6 +595,8 @@ fn documents_tab(s: &AppState, k: &Kit) -> El {
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(0.0)
+                        .shrink()
                         .gap(2.0)
                         .child(text(doc.title.clone()).font(k.ty.ui).color(k.c.text_base).wrap())
                         .child(text(format!("/{}", doc.slug)).font(k.ty.small.mono()).color(k.c.text_faint)),
@@ -620,7 +646,7 @@ fn document_detail_view(s: &AppState, doc: &Document, k: &Kit) -> El {
                     .variant(ButtonVariant::Contrast)
                     .icon(&ICON_EXTERNAL)
                     .on_press(move |s: &mut AppState| {
-                        s.queue_open_path(&format!("/api/documents/{doc_id}/content"));
+                        s.queue_open_path(&format!("/?doc={doc_id}"));
                     })
                     .build(k),
             );
@@ -653,17 +679,29 @@ fn document_detail_view(s: &AppState, doc: &Document, k: &Kit) -> El {
             );
     }
 
+    let content = col()
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(16.0)
+        .gap(12.0)
+        .child(text(doc.title.clone()).font(title_style).color(k.c.text_base).wrap())
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .child(Markdown::new(&doc.body_md).build(k)),
+        );
+
     col()
         .key(format!("ios-doc-detail-scroll-{}", doc.id))
         .w_full()
-        .h_full()
+        .grow(1.0)
         .min_h(0.0)
+        .min_w(0.0)
         .shrink()
         .scroll(ScrollSpec { stick_bottom: false })
-        .padding(16.0)
-        .gap(12.0)
-        .child(text(doc.title.clone()).font(title_style).color(k.c.text_base).wrap())
-        .child(Markdown::new(&doc.body_md).build(k))
+        .child(content)
 }
 
 fn prs_tab(s: &AppState, k: &Kit) -> El {

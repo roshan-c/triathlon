@@ -16,14 +16,22 @@ import type { View } from "./lib/store";
 import { applyTheme, readStoredTheme } from "./lib/theme";
 import type { ThemeMode } from "./lib/theme";
 
+function readInitialDocId(): string | null {
+  return new URLSearchParams(window.location.search).get("doc");
+}
+
+function readInitialView(): View {
+  return readInitialDocId() !== null ? "documents" : "issues";
+}
+
 function Workspace() {
   const state = useAppState();
-  const [view, setView] = useState<View>("issues");
+  const [view, setView] = useState<View>(readInitialView);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [issueQuery, setIssueQuery] = useState("");
   const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
   const [selectedPrId, setSelectedPrId] = useState<string | null>(null);
-  const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(null);
+  const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(readInitialDocId);
   const [newIssueOpen, setNewIssueOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(() => readStoredTheme());
