@@ -80,7 +80,9 @@ mod tests {
             doc.title =
                 "Very Long Document Title That Should Truncate Cleanly On Narrow iPhone Screens"
                     .to_owned();
-            let mut long_md = String::from("# Long Architecture Specification\n\n");
+            let mut long_md = String::from(
+                "# Long Architecture Specification\n\n| Column One | Column Two | Column Three | Column Four | Column Five | Column Six |\n|---|---|---|---|---|---|\n| alpha-value | beta-value | gamma-value | delta-value | epsilon-value | zeta-value |\n\n",
+            );
             for idx in 1..=35 {
                 long_md.push_str(&format!(
                     "## Section {idx}\n\nThis is paragraph {idx} of a long document with enough content to overflow an iPhone viewport vertically and wrap cleanly across the narrow 393pt width.\n\n"

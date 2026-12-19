@@ -641,7 +641,7 @@ fn issue_detail_view(s: &AppState, issue: &Issue, k: &Kit) -> El {
     let body_el = if issue.body_md.trim().is_empty() {
         text("No description").font(k.ty.body).color(k.c.text_faint)
     } else {
-        Markdown::new(&issue.body_md).build(k)
+        Markdown::new(&issue.body_md).scroll_wide(true).build(k)
     };
 
     let mut comments_col = col().w_full().gap(8.0);
@@ -658,7 +658,7 @@ fn issue_detail_view(s: &AppState, issue: &Issue, k: &Kit) -> El {
                     .fill(k.c.layer_01)
                     .border(1.0, k.c.border_weak)
                     .child(text(c.author.clone()).font(k.ty.small_medium).color(k.c.text_muted))
-                    .child(Markdown::new(&c.body_md).build(k)),
+                    .child(Markdown::new(&c.body_md).scroll_wide(true).build(k)),
             );
         }
     }
@@ -928,7 +928,7 @@ fn document_detail_pane(s: &AppState, doc: &Document, k: &Kit) -> El {
                         .font(TextStyle::new(18.0, 600.0).lh(24.0))
                         .color(k.c.text_base),
                 )
-                .child(Markdown::new(&doc.body_md).build(k)),
+                .child(Markdown::new(&doc.body_md).scroll_wide(true).build(k)),
         )
 }
 
