@@ -15,6 +15,7 @@ use rune::AppHandle;
 use rune::TextEdit;
 #[cfg(not(target_arch = "wasm32"))]
 use rune::Waker;
+use rune_kit::SwipeState;
 use rune_kit::diff::{Annotation, DiffState, LineRange, LineRef, Side, parse as parse_diff};
 use rune_kit::shell::PaneState;
 
@@ -106,6 +107,7 @@ pub enum ApiEvent {
 
 pub struct AppState {
     pub sidebar: PaneState,
+    pub swipe_rows: SwipeState<String>,
     pub view: View,
     pub dark_mode: bool,
     pub auth_state: AuthState,
@@ -215,6 +217,7 @@ impl AppState {
         #[allow(unused_mut)]
         let mut state = Self {
             sidebar: PaneState::new(224.0).range(176.0, 320.0),
+            swipe_rows: SwipeState::new(),
             view: initial_view,
             dark_mode: true,
             auth_state,
@@ -540,6 +543,10 @@ impl AppState {
         let Some(id) = self.selected_issue_id.clone() else {
             return;
         };
+        self.delete_issue_by_id(id);
+    }
+
+    pub fn delete_issue_by_id(&mut self, id: String) {
         self.status_message = Some("Deleting issue…".to_owned());
         #[cfg(not(target_arch = "wasm32"))]
         self.spawn(move |client| {
@@ -554,6 +561,85 @@ impl AppState {
                 ApiEvent::IssueDeleted(id, res)
             });
         }
+    }
+
+    pub fn toggle_issue_done(&mut self, id: String) {
+        let next = self
+            .issues
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| if i.status == "done" { "in_progress" } else { "done" })
+            .unwrap_or("done");
+        self.update_issue_status(id, next.to_owned());
+    }
+
+    pub fn cycle_issue_status_by_id(&mut self, id: String) {
+        let Some(current) = self.issues.iter().find(|i| i.id == id).map(|i| i.status.clone())
+        else {
+            return;
+        };
+        let pos = STATUSES.iter().position(|s| *s == current).unwrap_or(0);
+        let next = STATUSES[(pos + 1) % STATUSES.len()];
+        self.update_issue_status(id, next.to_owned());
+    }
+
+    pub fn cycle_issue_priority_by_id(&mut self, id: String) {
+        let Some(current) = self.issues.iter().find(|i| i.id == id).map(|i| i.priority.clone())
+        else {
+            return;
+        };
+        let pos = PRIORITIES.iter().position(|p| *p == current).unwrap_or(0);
+        let next = PRIORITIES[(pos + 1) % PRIORITIES.len()];
+        self.update_issue_priority(id, next.to_owned());
+    }
+
+    pub fn approve_pr_by_id(&mut self, pr_id: String) {
+        self.status_message = Some("Submitting APPROVE…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| {
+            let res = client.submit_pr_review(&pr_id, "APPROVE", "", Vec::new());
+            ApiEvent::PrReviewed(pr_id, "approved".to_owned(), res)
+        });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.submit_pr_review(&pr_id, "APPROVE", "", Vec::new()).await;
+                ApiEvent::PrReviewed(pr_id, "approved".to_owned(), res)
+            });
+        }
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        if self.new_issue_open {
+            self.close_new_issue();
+            return true;
+        }
+        if self.view == View::Issues && self.selected_issue_id.is_some() {
+            self.selected_issue_id = None;
+            return true;
+        }
+        if self.view == View::Documents && self.selected_doc_id.is_some() {
+            self.selected_doc_id = None;
+            self.sync_doc_overlay();
+            return true;
+        }
+        if self.view == View::Prs && self.selected_pr_id.is_some() {
+            self.selected_pr_id = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn step_view(&mut self, delta: isize) -> bool {
+        let tabs = [View::Issues, View::Documents, View::Prs, View::Settings];
+        let idx = tabs.iter().position(|v| *v == self.view).unwrap_or(0) as isize;
+        let next = (idx + delta).clamp(0, (tabs.len() - 1) as isize) as usize;
+        if tabs[next] == self.view {
+            return false;
+        }
+        self.set_view(tabs[next]);
+        true
     }
 
     pub fn create_new_document(&mut self) {
@@ -587,6 +673,10 @@ impl AppState {
         let Some(id) = self.selected_doc_id.clone() else {
             return;
         };
+        self.delete_document_by_id(id);
+    }
+
+    pub fn delete_document_by_id(&mut self, id: String) {
         self.hide_doc_overlay();
         self.status_message = Some("Deleting document…".to_owned());
         #[cfg(not(target_arch = "wasm32"))]

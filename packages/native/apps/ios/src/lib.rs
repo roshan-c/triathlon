@@ -119,4 +119,32 @@ mod tests {
             "expected document container width <= 393.5, got {width}"
         );
     }
+
+    #[test]
+    fn ios_gestures_navigation_and_swipe_rows_render() {
+        let mut state = AppState::new();
+        state.apply_demo_scene();
+        let mut rt = Runtime::new(state, view::view, (393.0, 852.0), Env::new(true, 3.0));
+        rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+        rt.frame(0.0);
+
+        assert!(rt.find("sw-iss-iss-1").is_some());
+
+        // Step across tabs and open/pop a detail view via gesture helpers
+        assert!(rt.state.step_view(1));
+        assert_eq!(rt.state.view, View::Documents);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("sw-doc-doc-1").is_some());
+
+        rt.state.open_document("doc-1".to_owned());
+        assert!(rt.state.go_back());
+        assert!(rt.state.selected_doc_id.is_none());
+
+        assert!(rt.state.step_view(1));
+        assert_eq!(rt.state.view, View::Prs);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("sw-pr-pr-1").is_some());
+    }
 }

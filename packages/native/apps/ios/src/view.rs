@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
-use rune::{Color, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
+use rune::{
+    Color, Cx, Drag, El, Haptic, HapticOutcome, Icon, ImpactStrength, Phase, ScrollSpec,
+    SwipeEdge, TextStyle, Tx, col, el, icon, row, text,
+};
 use rune_kit::diff::{DiffView, FoldRow};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Kit, Markdown, SegmentedControl, TextArea, TextInput,
+    Button, ButtonVariant, ControlSize, Kit, Markdown, SegmentedControl, SwipeAction,
+    SwipeActionTone, SwipeRow, TextArea, TextInput,
 };
 use triathlon_core::models::{
     Document, Issue, PRIORITIES, PullRequest, STATUSES, format_bytes, priority_label, status_label,
@@ -33,6 +37,25 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(k.c.bg_base)
+        .on_edge_drag(SwipeEdge::Left, 28.0, |s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            if d.phase == Phase::Up && d.dx > 56.0 {
+                if s.go_back() {
+                    tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                } else if s.step_view(-1) {
+                    tx.haptic(Haptic::Selection);
+                }
+            }
+        })
+        .on_edge_drag(SwipeEdge::Right, 28.0, |s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            if d.phase == Phase::Up && d.dx < -56.0 {
+                let in_detail = (s.view == View::Issues && s.selected_issue_id.is_some())
+                    || (s.view == View::Documents && s.selected_doc_id.is_some())
+                    || (s.view == View::Prs && s.selected_pr_id.is_some());
+                if !in_detail && s.step_view(1) {
+                    tx.haptic(Haptic::Selection);
+                }
+            }
+        })
         .child(header);
     if let Some(banner) = error_banner(s, &k) {
         page = page.child(banner);
@@ -98,7 +121,11 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
         .gap(8.0)
         .items_center()
         .fill(k.c.bg_base)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak);
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .on_long_press(|s: &mut AppState, _, tx: &mut Tx| {
+            tx.haptic(Haptic::Selection);
+            s.start_sync();
+        });
 
     if is_detail {
         bar = bar.child(
@@ -271,7 +298,12 @@ fn tab_item(
         .h(48.0)
         .center()
         .gap(3.0)
-        .on_press(move |s: &mut AppState| s.view = target)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            if s.view != target {
+                tx.haptic(Haptic::Selection);
+                s.set_view(target);
+            }
+        })
         .child(icon(sym, 17.0).color(tint))
         .child(text(label).font(k.ty.small).color(tint))
 }
@@ -373,7 +405,7 @@ fn issues_tab(s: &AppState, k: &Kit) -> El {
         );
     } else {
         for issue in issues {
-            list = list.child(issue_row(issue, k));
+            list = list.child(issue_row(s, issue, k));
         }
     }
 
@@ -396,8 +428,14 @@ fn filter_pill(label: &str, value: Option<&'static str>, active: bool, k: &Kit) 
         )
 }
 
-fn issue_row(issue: &Issue, k: &Kit) -> El {
+fn issue_row(s: &AppState, issue: &Issue, k: &Kit) -> El {
     let id = issue.id.clone();
+    let id_lp = issue.id.clone();
+    let id_done = issue.id.clone();
+    let id_status = issue.id.clone();
+    let id_del = issue.id.clone();
+    let is_done = issue.status == "done";
+
     let mut meta = row()
         .gap(8.0)
         .items_center()
@@ -418,17 +456,58 @@ fn issue_row(issue: &Issue, k: &Kit) -> El {
         );
     }
 
-    col()
+    let content = col()
         .key(format!("iss-{}", issue.id))
         .w_full()
         .min_h(56.0)
         .px(14.0)
         .py(10.0)
         .gap(4.0)
+        .fill(k.c.bg_base)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
         .on_press(move |s: &mut AppState| s.open_issue(id.clone()))
+        .on_long_press(move |s: &mut AppState, _, tx: &mut Tx| {
+            tx.haptic(Haptic::Impact(ImpactStrength::Medium));
+            s.cycle_issue_priority_by_id(id_lp.clone());
+        })
         .child(meta)
-        .child(text(issue.title.clone()).font(k.ty.ui).color(k.c.text_base).wrap())
+        .child(text(issue.title.clone()).font(k.ty.ui).color(k.c.text_base).wrap());
+
+    SwipeRow::new(
+        format!("sw-iss-{}", issue.id),
+        format!("iss:{}", issue.id),
+        &s.swipe_rows,
+        content,
+    )
+    .surface_fill(k.c.bg_base)
+    .leading_full_swipe(true)
+    .leading(
+        SwipeAction::new("done", if is_done { "Reopen" } else { "Done" })
+            .icon(&ICON_CHECK)
+            .tone(SwipeActionTone::Success)
+            .on_trigger_tx(move |s: &mut AppState, tx: &mut Tx| {
+                tx.haptic(Haptic::Notify(HapticOutcome::Success));
+                s.toggle_issue_done(id_done.clone());
+            }),
+    )
+    .trailing(
+        SwipeAction::new("status", "Status")
+            .tone(SwipeActionTone::Info)
+            .on_trigger_tx(move |s: &mut AppState, tx: &mut Tx| {
+                tx.haptic(Haptic::Selection);
+                s.cycle_issue_status_by_id(id_status.clone());
+            }),
+    )
+    .trailing(
+        SwipeAction::new("delete", "Delete")
+            .danger()
+            .on_trigger_tx(move |s: &mut AppState, tx: &mut Tx| {
+                tx.haptic(Haptic::Impact(ImpactStrength::Medium));
+                s.delete_issue_by_id(id_del.clone());
+            }),
+    )
+    .bind(|s: &mut AppState| &mut s.swipe_rows)
+    .build(k)
 }
 
 fn issue_detail_view(s: &AppState, issue: &Issue, k: &Kit) -> El {
@@ -614,7 +693,25 @@ fn documents_tab(s: &AppState, k: &Kit) -> El {
                         ),
                 );
             }
-            list = list.child(r);
+            let id_del = doc.id.clone();
+            let sw = SwipeRow::new(
+                format!("sw-doc-{}", doc.id),
+                format!("doc:{}", doc.id),
+                &s.swipe_rows,
+                r.fill(k.c.bg_base),
+            )
+            .surface_fill(k.c.bg_base)
+            .trailing(
+                SwipeAction::new("delete", "Delete")
+                    .danger()
+                    .on_trigger_tx(move |s: &mut AppState, tx: &mut Tx| {
+                        tx.haptic(Haptic::Impact(ImpactStrength::Medium));
+                        s.delete_document_by_id(id_del.clone());
+                    }),
+            )
+            .bind(|s: &mut AppState| &mut s.swipe_rows)
+            .build(k);
+            list = list.child(sw);
         }
     }
 
@@ -735,22 +832,24 @@ fn prs_tab(s: &AppState, k: &Kit) -> El {
         );
     } else {
         for pr in prs {
-            list = list.child(pr_row(pr, k));
+            list = list.child(pr_row(s, pr, k));
         }
     }
 
     list
 }
 
-fn pr_row(pr: &PullRequest, k: &Kit) -> El {
+fn pr_row(s: &AppState, pr: &PullRequest, k: &Kit) -> El {
     let id = pr.id.clone();
-    col()
+    let id_approve = pr.id.clone();
+    let content = col()
         .key(format!("pr-{}", pr.id))
         .w_full()
         .min_h(58.0)
         .px(14.0)
         .py(10.0)
         .gap(4.0)
+        .fill(k.c.bg_base)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
         .on_press(move |s: &mut AppState| s.open_pr(id.clone()))
         .child(
@@ -767,11 +866,32 @@ fn pr_row(pr: &PullRequest, k: &Kit) -> El {
                     text(format!("{} → {}", pr.head_ref, pr.base_ref))
                         .font(k.ty.small.mono())
                         .color(k.c.text_faint)
-                        .grow(1.0),
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate_fade(),
                 )
                 .child(text(pr.state.clone()).font(k.ty.small).color(k.c.text_muted)),
         )
-        .child(text(pr.title.clone()).font(k.ty.ui).color(k.c.text_base).wrap())
+        .child(text(pr.title.clone()).font(k.ty.ui).color(k.c.text_base).wrap());
+
+    SwipeRow::new(
+        format!("sw-pr-{}", pr.id),
+        format!("pr:{}", pr.id),
+        &s.swipe_rows,
+        content,
+    )
+    .surface_fill(k.c.bg_base)
+    .leading(
+        SwipeAction::new("approve", "Approve")
+            .icon(&ICON_CHECK)
+            .tone(SwipeActionTone::Success)
+            .on_trigger_tx(move |s: &mut AppState, tx: &mut Tx| {
+                tx.haptic(Haptic::Notify(HapticOutcome::Success));
+                s.approve_pr_by_id(id_approve.clone());
+            }),
+    )
+    .bind(|s: &mut AppState| &mut s.swipe_rows)
+    .build(k)
 }
 
 fn settings_tab(s: &AppState, k: &Kit) -> El {
@@ -860,6 +980,19 @@ fn new_issue_sheet(s: &AppState, k: &Kit, top: f32, bottom: f32) -> El {
         );
     }
 
+    let grabber = row()
+        .key("ios-sheet-grabber")
+        .w_full()
+        .py(4.0)
+        .center()
+        .on_drag(|s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            if d.phase == Phase::Up && d.dy > 52.0 {
+                tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                s.close_new_issue();
+            }
+        })
+        .child(el().size(36.0, 4.0).radius(2.0).fill(k.c.border_strong));
+
     let card = col()
         .w_full()
         .padding(16.0)
@@ -867,6 +1000,7 @@ fn new_issue_sheet(s: &AppState, k: &Kit, top: f32, bottom: f32) -> El {
         .radius(14.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_base)
+        .child(grabber)
         .child(text("New Issue").font(k.ty.ui_medium).color(k.c.text_base))
         .child(
             TextInput::new(&s.new_issue_title)
