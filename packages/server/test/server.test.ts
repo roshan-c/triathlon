@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Effect, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 
-import { Attachment, NotFoundError } from "@triathlon/protocol";
+import { Attachment, NotFoundError, PushConfigResponse } from "@triathlon/protocol";
 
 import type {
   ApiTokenInfo,
@@ -38,6 +38,7 @@ import {
   verifyWebhookSignature,
 } from "../src/github.ts";
 import { handleMcpRequest } from "../src/mcp.ts";
+import { listPushSubscriptions } from "../src/push.ts";
 import type { Env } from "../src/env.ts";
 import type { DocumentWithLinks, MutationResult, TriRepoService } from "../src/repo.ts";
 import { triRepoForDb } from "../src/repo.ts";
@@ -499,6 +500,7 @@ const freshRepo = () => {
     "0001_initial.sql",
     "0002_document_formats.sql",
     "0003_cycles_subissues_inbox_fts.sql",
+    "0004_push_subscriptions.sql",
   ]) {
     const migrationUrl = new URL(`../migrations/${file}`, import.meta.url);
     const sql = readFileSync(migrationUrl.pathname, "utf8");
@@ -506,7 +508,9 @@ const freshRepo = () => {
     sqlite.exec(sql);
   }
 
-  return { repo: triRepoForDb(createSqliteD1(sqlite)), sqlite };
+  const db = createSqliteD1(sqlite);
+
+  return { repo: triRepoForDb(db), sqlite, db };
 };
 
 const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect);
@@ -666,6 +670,176 @@ describe("Sub-issues and relations", () => {
 
     await run(repo.deleteRelation(relation.value.id, "tester"));
     expect((await run(repo.listRelations(parent.value.id))).length).toBe(0);
+  });
+});
+
+// SAFETY: Push routes only access DB and auth bypass fields.
+const pushEnvForDb = (db: D1Database): Env => ({
+  DB: db,
+  SYNC_HUB: {} as DurableObjectNamespace,
+  ENVIRONMENT: "development",
+  DEV_BYPASS_AUTH: "true",
+});
+
+describe("Web Push subscriptions", () => {
+  it("reports push config based on VAPID configuration", async () => {
+    const { db } = freshRepo();
+    const app = createApp();
+    const env = pushEnvForDb(db);
+
+    const disabledResponse = await app.request(
+      "https://triathlon.test/api/push/config",
+      undefined,
+      env,
+    );
+
+    expect(disabledResponse.status).toBe(200);
+
+    const disabledConfig = Schema.decodeUnknownSync(PushConfigResponse)(
+      await disabledResponse.json(),
+    );
+
+    expect(disabledConfig.enabled).toBe(false);
+    expect(disabledConfig.publicKey).toBeNull();
+
+    const enabledEnv: Env = {
+      ...env,
+      VAPID_PUBLIC_KEY: "test-public-key",
+      VAPID_PRIVATE_KEY: "test-private-key",
+    };
+
+    const enabledResponse = await app.request(
+      "https://triathlon.test/api/push/config",
+      undefined,
+      enabledEnv,
+    );
+
+    expect(enabledResponse.status).toBe(200);
+
+    const enabledConfig = Schema.decodeUnknownSync(PushConfigResponse)(
+      await enabledResponse.json(),
+    );
+
+    expect(enabledConfig.enabled).toBe(true);
+    expect(enabledConfig.publicKey).toBe("test-public-key");
+  });
+
+  it("saves and removes a push subscription", async () => {
+    const { db } = freshRepo();
+    const app = createApp();
+    const env = pushEnvForDb(db);
+
+    const payload = {
+      endpoint: "https://push.example.test/subscription-1",
+      keys: {
+        p256dh: "p256dh-key",
+        auth: "auth-secret",
+      },
+    };
+
+    const subscribeResponse = await app.request(
+      "https://triathlon.test/api/push/subscribe",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "user-agent": "vitest-browser",
+        },
+        body: JSON.stringify(payload),
+      },
+      env,
+    );
+
+    expect(subscribeResponse.status).toBe(200);
+    expect(await subscribeResponse.json()).toEqual({ ok: true });
+
+    const firstRows = await listPushSubscriptions(db);
+
+    expect(firstRows.length).toBe(1);
+    expect(firstRows[0]?.endpoint).toBe(payload.endpoint);
+    expect(firstRows[0]?.p256dh).toBe(payload.keys.p256dh);
+    expect(firstRows[0]?.auth).toBe(payload.keys.auth);
+    expect(firstRows[0]?.user_agent).toBe("vitest-browser");
+
+    const duplicateResponse = await app.request(
+      "https://triathlon.test/api/push/subscribe",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...payload,
+          keys: { p256dh: "updated-key", auth: "updated-auth" },
+        }),
+      },
+      env,
+    );
+
+    expect(duplicateResponse.status).toBe(200);
+
+    const updatedRows = await listPushSubscriptions(db);
+
+    expect(updatedRows.length).toBe(1);
+    expect(updatedRows[0]?.p256dh).toBe("updated-key");
+
+    const unsubscribeResponse = await app.request(
+      "https://triathlon.test/api/push/subscribe",
+      {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ endpoint: payload.endpoint }),
+      },
+      env,
+    );
+
+    expect(unsubscribeResponse.status).toBe(200);
+    expect(await unsubscribeResponse.json()).toEqual({ ok: true });
+    expect((await listPushSubscriptions(db)).length).toBe(0);
+  });
+
+  it("removes a subscription via the unsubscribe route and no-ops test pushes", async () => {
+    const { db } = freshRepo();
+    const app = createApp();
+    const env = pushEnvForDb(db);
+
+    await app.request(
+      "https://triathlon.test/api/push/subscribe",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          endpoint: "https://push.example.test/subscription-2",
+          keys: { p256dh: "p256dh-key", auth: "auth-secret" },
+        }),
+      },
+      env,
+    );
+
+    const unsubscribeResponse = await app.request(
+      "https://triathlon.test/api/push/unsubscribe",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ endpoint: "https://push.example.test/subscription-2" }),
+      },
+      env,
+    );
+
+    expect(unsubscribeResponse.status).toBe(200);
+    expect(await unsubscribeResponse.json()).toEqual({ ok: true });
+    expect((await listPushSubscriptions(db)).length).toBe(0);
+
+    const testResponse = await app.request(
+      "https://triathlon.test/api/push/test",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      },
+      env,
+    );
+
+    expect(testResponse.status).toBe(200);
+    expect(await testResponse.json()).toEqual({ ok: true, sent: 0, failed: 0, removed: 0 });
   });
 });
 

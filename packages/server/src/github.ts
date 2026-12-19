@@ -7,6 +7,7 @@ import type {
   GitHubAppInfoResponse,
   GitHubInstalledRepo,
   GitHubSyncBackfillResponse,
+  InboxItem,
   Issue,
   IssueStatus,
   MergePrInput,
@@ -1307,6 +1308,7 @@ const handleIssuesWebhook = (
 const handleIssueCommentWebhook = (
   repo: TriRepoService,
   payloadText: string,
+  onInboxItem?: (item: InboxItem) => void,
 ): Effect.Effect<boolean, RepoError> =>
   Effect.gen(function* () {
     const payload = yield* decodeWebhookPayload(IssueCommentWebhookSchema, payloadText);
@@ -1338,7 +1340,7 @@ const handleIssueCommentWebhook = (
     );
 
     if (payload.action === "created") {
-      yield* repo.createInboxItem(
+      const created = yield* repo.createInboxItem(
         {
           projectId: project.id,
           kind: "comment",
@@ -1349,6 +1351,8 @@ const handleIssueCommentWebhook = (
         },
         "github",
       );
+
+      onInboxItem?.(created.value);
     }
 
     return true;
@@ -1357,6 +1361,7 @@ const handleIssueCommentWebhook = (
 const handlePullRequestWebhook = (
   repo: TriRepoService,
   payloadText: string,
+  onInboxItem?: (item: InboxItem) => void,
 ): Effect.Effect<boolean, RepoError> =>
   Effect.gen(function* () {
     const payload = yield* decodeWebhookPayload(PullRequestWebhookSchema, payloadText);
@@ -1372,7 +1377,7 @@ const handlePullRequestWebhook = (
     );
 
     if (payload.action === "review_requested") {
-      yield* repo.createInboxItem(
+      const created = yield* repo.createInboxItem(
         {
           projectId: project.id,
           kind: "pr_review_requested",
@@ -1383,6 +1388,8 @@ const handlePullRequestWebhook = (
         },
         "github",
       );
+
+      onInboxItem?.(created.value);
     }
 
     return true;
@@ -1391,6 +1398,7 @@ const handlePullRequestWebhook = (
 const handlePullRequestReviewWebhook = (
   repo: TriRepoService,
   payloadText: string,
+  onInboxItem?: (item: InboxItem) => void,
 ): Effect.Effect<boolean, RepoError> =>
   Effect.gen(function* () {
     const payload = yield* decodeWebhookPayload(PullRequestReviewWebhookSchema, payloadText);
@@ -1426,7 +1434,7 @@ const handlePullRequestReviewWebhook = (
     );
 
     if (payload.action === "submitted") {
-      yield* repo.createInboxItem(
+      const created = yield* repo.createInboxItem(
         {
           projectId: project.id,
           kind: "comment",
@@ -1437,6 +1445,8 @@ const handlePullRequestReviewWebhook = (
         },
         "github",
       );
+
+      onInboxItem?.(created.value);
     }
 
     return true;
@@ -1445,6 +1455,7 @@ const handlePullRequestReviewWebhook = (
 const handlePullRequestReviewCommentWebhook = (
   repo: TriRepoService,
   payloadText: string,
+  onInboxItem?: (item: InboxItem) => void,
 ): Effect.Effect<boolean, RepoError> =>
   Effect.gen(function* () {
     const payload = yield* decodeWebhookPayload(PullRequestReviewCommentWebhookSchema, payloadText);
@@ -1477,7 +1488,7 @@ const handlePullRequestReviewCommentWebhook = (
       prId = existing.id;
     }
 
-    yield* repo.createInboxItem(
+    const created = yield* repo.createInboxItem(
       {
         projectId: project.id,
         kind: "comment",
@@ -1489,12 +1500,15 @@ const handlePullRequestReviewCommentWebhook = (
       "github",
     );
 
+    onInboxItem?.(created.value);
+
     return true;
   });
 
 const handleCheckRunWebhook = (
   repo: TriRepoService,
   payloadText: string,
+  onInboxItem?: (item: InboxItem) => void,
 ): Effect.Effect<boolean, RepoError> =>
   Effect.gen(function* () {
     const payload = yield* decodeWebhookPayload(CheckRunWebhookSchema, payloadText);
@@ -1518,7 +1532,7 @@ const handleCheckRunWebhook = (
       const entityId = firstPr !== undefined ? firstPr.id : payload.check_run.head_sha;
       const checkName = payload.check_run.name ?? "CI check";
 
-      yield* repo.createInboxItem(
+      const created = yield* repo.createInboxItem(
         {
           projectId: project.id,
           kind: "ci_failed",
@@ -1529,6 +1543,8 @@ const handleCheckRunWebhook = (
         },
         "github",
       );
+
+      onInboxItem?.(created.value);
     }
 
     return true;
@@ -1562,6 +1578,7 @@ export const processGitHubWebhook = (
   repo: TriRepoService,
   eventName: string,
   payloadText: string,
+  onInboxItem?: (item: InboxItem) => void,
 ): Effect.Effect<WebhookResult, RepoError> =>
   Effect.gen(function* () {
     switch (eventName) {
@@ -1572,31 +1589,35 @@ export const processGitHubWebhook = (
       }
 
       case "issue_comment": {
-        const handled = yield* handleIssueCommentWebhook(repo, payloadText);
+        const handled = yield* handleIssueCommentWebhook(repo, payloadText, onInboxItem);
 
         return { handled, event: eventName };
       }
 
       case "pull_request": {
-        const handled = yield* handlePullRequestWebhook(repo, payloadText);
+        const handled = yield* handlePullRequestWebhook(repo, payloadText, onInboxItem);
 
         return { handled, event: eventName };
       }
 
       case "pull_request_review": {
-        const handled = yield* handlePullRequestReviewWebhook(repo, payloadText);
+        const handled = yield* handlePullRequestReviewWebhook(repo, payloadText, onInboxItem);
 
         return { handled, event: eventName };
       }
 
       case "pull_request_review_comment": {
-        const handled = yield* handlePullRequestReviewCommentWebhook(repo, payloadText);
+        const handled = yield* handlePullRequestReviewCommentWebhook(
+          repo,
+          payloadText,
+          onInboxItem,
+        );
 
         return { handled, event: eventName };
       }
 
       case "check_run": {
-        const handled = yield* handleCheckRunWebhook(repo, payloadText);
+        const handled = yield* handleCheckRunWebhook(repo, payloadText, onInboxItem);
 
         return { handled, event: eventName };
       }

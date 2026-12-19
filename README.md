@@ -2,6 +2,18 @@
 
 A self-hosted, Linear-style issue tracker, document workspace, and GitHub PR review client built for solo developers and small teams — powered by **Cloudflare Workers** (`Hono` + `Effect` + `D1` + `R2` + Hibernating `SyncHub` Durable Object) with Web, CLI, MCP, and native **Rune** (macOS, Windows, iOS, WebAssembly) clients.
 
+> **Try the live read-only demo:** **[https://tri.gart.cloud/demo](https://tri.gart.cloud/demo)** — zero sign-in required.
+
+---
+
+## Install
+
+- **CLI (npm):** `npm i -g @triathlon/cli`
+- **CLI (Homebrew):** `brew install roshan-c/triathlon/tri` (see `Formula/tri.rb`)
+- **CLI (standalone):** download `tri.mjs` from [GitHub Releases](https://github.com/roshan-c/triathlon/releases/latest)
+- **macOS (Apple Silicon):** download `Triathlon-macos-arm64.app.zip` from [GitHub Releases](https://github.com/roshan-c/triathlon/releases/latest)
+- **Windows (x64):** download `Triathlon-windows-x64.exe` from [GitHub Releases](https://github.com/roshan-c/triathlon/releases/latest)
+
 ---
 
 ## Highlights
@@ -12,12 +24,25 @@ A self-hosted, Linear-style issue tracker, document workspace, and GitHub PR rev
 - **R2 Image Attachments:** Paste or drop PNG, JPEG, WebP, GIF, and AVIF images (up to 10 MB) into any Markdown editor to store them in R2 via `POST /api/attachments` and insert `![filename](/api/attachments/<id>)` at the cursor; authenticated clients stream them from `GET /api/attachments/:id` with private caching.
 - **Interactive `/demo` Mode:** Open `/demo` (or append `?demo=1`) for a read-only, zero-network demo workspace seeded with projects, cycles, sub-issues, relations, inbox items, documents, and a sample PR diff viewer — plus full `⌘K` command palette search.
 - **Two-Way GitHub App Integration:** Webhooks keep PRs, CI checks, reviews, and synced GitHub Issues up to date without polling, plus 1-click repository linking and backfill from Settings.
-- **Native Clients (`packages/native`):** Unified Rust workspace built with [`anomalyco/rune`](https://github.com/anomalyco/rune) targeting **macOS**, **Windows**, **iOS**, and **WebAssembly** (`/rune/`).
+- **Native Clients (`packages/native`):** Unified Rust workspace built with [`anomalyco/rune`](https://github.com/anomalyco/rune) targeting **macOS**, **Windows**, **iOS**, and **WebAssembly** (`/rune/`). Native iOS and macOS apps include an in-app `WKWebView` viewer for HTML and MHTML documents.
+- **Offline Write Queue:** Local mutations queue while disconnected and replay cleanly when connectivity returns.
 - **Local `.tri/` Mirror, Metrics & MCP (`packages/cli`):**
   - `tri pull` / `tri push` mirrors issues, docs, and events into a repo's `.tri/` directory.
   - `tri docs upload <file>` uploads HTML/MHTML/Markdown files directly from the terminal.
   - `tri metrics` computes lead/cycle time locally from `.tri/events.jsonl`.
   - Remote HTTP MCP at `/mcp` and local stdio proxy via `tri mcp` (13 tools for issues, comments, docs, and PRs).
+
+---
+
+## What's New in v4.1.0
+
+- **Cycles & Rollover:** Plan active, upcoming, and completed cycles with progress bars and one-click rollover of unfinished issues into the next cycle.
+- **Sub-Issues & Relations:** Parent/child issue hierarchy with sub-issue progress plus `blocks`, `blocked_by`, and `relates_to` relations.
+- **Inbox & Web Push Notifications:** Unified inbox for PR reviews, CI failures, comments, and issue activity, with mark-read/dismiss actions and optional Web Push notifications.
+- **D1 FTS5 Full-Text Search:** Full-text search across issues, comments, documents, and pull requests, wired into the `⌘K` Command Palette.
+- **R2 Image Attachments:** Paste or drop PNG, JPEG, WebP, GIF, and AVIF images (up to 10 MB) into any Markdown editor; stored in R2 and rendered inline.
+- **Offline Write Queue:** Local mutations queue while disconnected and replay cleanly when connectivity returns.
+- **Native HTML/MHTML Viewer:** Native iOS and macOS clients render saved HTML and MHTML documents inside an in-app `WKWebView` viewer.
 
 ---
 
@@ -66,7 +91,7 @@ pnpm dev:web
 
 In local dev without `GITHUB_OAUTH_CLIENT_SECRET` set, authentication is bypassed automatically so you can test immediately at `http://localhost:5173/`.
 
-To preview the full read-only UI without a backend, open `http://localhost:5173/demo` (or add `?demo=1` to any web URL).
+To preview the full read-only UI without a backend, open `http://localhost:5173/demo` (or add `?demo=1` to any web URL). The hosted demo is live at [https://tri.gart.cloud/demo](https://tri.gart.cloud/demo) with zero sign-in required.
 
 To test real GitHub OAuth & webhooks locally, copy `packages/server/.dev.vars.example` to `packages/server/.dev.vars` and fill in your GitHub App credentials.
 

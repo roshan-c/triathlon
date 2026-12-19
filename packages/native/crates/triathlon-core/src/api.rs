@@ -8,12 +8,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::models::{
-    ApiTokenInfo, AuthMeResponse, CreateCommentInput, CreateCycleInput, CreateDocumentInput,
-    CreateIssueInput, CreateIssueRelationInput, CreateProjectInput, CreateTokenInput,
-    CreateTokenResponse, Cycle, Document, GitHubAppInfoResponse, GitHubSyncBackfillResponse,
-    Issue, IssueComment, IssueDetailResponse, IssueRelation, MergePrInput,
-    PrDetailResponse, PrInlineCommentInput, Project, SearchHit, SubmitPrReviewInput, SyncResponse,
-    UpdateDocumentInput, UpdateIssueInput, UserConfig,
+    ApiTokenInfo, AttachmentUploadResponse, AuthMeResponse, CreateCommentInput, CreateCycleInput,
+    CreateDocumentInput, CreateIssueInput, CreateIssueRelationInput, CreateProjectInput,
+    CreateTokenInput, CreateTokenResponse, Cycle, Document, GitHubAppInfoResponse,
+    GitHubSyncBackfillResponse, Issue, IssueComment, IssueDetailResponse, IssueRelation,
+    MergePrInput, PrDetailResponse, PrInlineCommentInput, Project, SearchHit,
+    SubmitPrReviewInput, SyncResponse, UpdateDocumentInput, UpdateIssueInput, UserConfig,
+    image_content_type,
 };
 
 fn data_dir() -> Option<PathBuf> {
@@ -280,6 +281,53 @@ impl ApiClient {
 
     pub fn get_document_content(&self, id: &str) -> Result<String, String> {
         self.get_text(&format!("/api/documents/{id}/content"))
+    }
+
+    pub fn upload_attachment(&self, path: &Path) -> Result<AttachmentUploadResponse, String> {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment");
+        let bytes = fs::read(path).map_err(|e| format!("Cannot read {filename}: {e}"))?;
+        let content_type = image_content_type(filename);
+        self.upload_attachment_bytes(filename, &bytes, content_type)
+    }
+
+    pub fn upload_attachment_bytes(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+        content_type: &str,
+    ) -> Result<AttachmentUploadResponse, String> {
+        let boundary = "----TriathlonNativeAttachmentBoundary7MA4YWxkTrZu0gW";
+        let safe_name = filename.replace('"', "_");
+        let mut body = Vec::with_capacity(bytes.len() + 512);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let mut resp = self
+            .agent()
+            .post(&self.url("/api/attachments"))
+            .header("Accept", "application/json")
+            .header("Authorization", &self.auth_header())
+            .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+            .send(&body[..])
+            .map_err(|e| format!("Upload failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("Read failed: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}: {}", summarize(&text)));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))
     }
 
     pub fn get_pr(&self, id: &str) -> Result<PrDetailResponse, String> {

@@ -20,6 +20,14 @@ GITHUB_WEBHOOK_SECRET=replace_with_webhook_secret_from_github_app
 #   awk 'NF {sub(/\r/, ""); printf "%s\\n",$0;}' ~/Downloads/your-app.pem
 GITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA...\n-----END RSA PRIVATE KEY-----\n"
 
+# Web Push / VAPID (optional; push notifications no-op when unset).
+# Generate a P-256 key pair, e.g. with web-push:
+#   npx web-push generate-vapid-keys
+VAPID_PUBLIC_KEY=replace_with_base64url_vapid_public_key
+VAPID_PRIVATE_KEY=replace_with_base64url_vapid_private_key
+# Contact subject: mailto:you@example.com or https://your-site.example
+VAPID_SUBJECT=mailto:you@example.com
+
 # Optional: set to "true" to bypass GitHub OAuth during local dev even when
 # GITHUB_OAUTH_CLIENT_SECRET is set.
 # DEV_BYPASS_AUTH=true

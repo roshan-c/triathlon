@@ -22,11 +22,12 @@ use rune_kit::shell::PaneState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::api::{ApiClient, load_cache, load_config, save_config};
 use crate::models::{
-    ApiTokenInfo, AuthMeResponse, CreateDocumentInput, CreateIssueInput, CreateProjectInput,
-    CreateTokenResponse, Cycle, Document, GitHubAppInfoResponse, GitHubSyncBackfillResponse,
-    InboxItem, Issue, IssueComment, IssueDetailResponse, IssueRelation, PRIORITIES,
-    PrDetailResponse, PrInlineCommentInput, Project, PullRequest, STATUSES, SearchHit,
-    SyncResponse, UpdateDocumentInput, UpdateIssueInput,
+    ApiTokenInfo, AttachmentUploadResponse, AuthMeResponse, CreateCycleInput, CreateDocumentInput,
+    CreateIssueInput, CreateProjectInput, CreateTokenResponse, Cycle, Document,
+    GitHubAppInfoResponse, GitHubSyncBackfillResponse, InboxItem, Issue, IssueComment,
+    IssueDetailResponse, IssueRelation, PRIORITIES, PrDetailResponse, PrInlineCommentInput,
+    Project, PullRequest, STATUSES, SearchHit, SyncResponse, UpdateDocumentInput,
+    UpdateIssueInput,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::models::UserConfig;
@@ -53,6 +54,7 @@ pub enum View {
     Inbox,
     Documents,
     Prs,
+    Cycles,
     Settings,
 }
 
@@ -103,6 +105,9 @@ pub enum ApiEvent {
     DocumentUpdated(Result<Document, String>),
     DocumentDeleted(String, Result<(), String>),
     DocumentUploaded(Result<Document, String>),
+    AttachmentUploaded(Result<AttachmentUploadResponse, String>),
+    CycleCreated(Result<Cycle, String>),
+    CycleRolledOver(Result<Cycle, String>),
     DocumentContentLoaded(String, Result<String, String>),
     PrDetailLoaded(String, Result<PrDetailResponse, String>),
     PrReviewed(String, String, Result<(), String>),
@@ -182,6 +187,11 @@ pub struct AppState {
     pub new_issue_body: TextEdit,
     pub new_issue_status: String,
     pub new_issue_priority: String,
+
+    // Cycles view form state
+    pub new_cycle_name: TextEdit,
+    pub new_cycle_start: TextEdit,
+    pub new_cycle_end: TextEdit,
 
     // Documents view state
     pub selected_doc_id: Option<String>,
@@ -300,6 +310,9 @@ impl AppState {
             new_issue_body: TextEdit::new(""),
             new_issue_status: "todo".to_owned(),
             new_issue_priority: "medium".to_owned(),
+            new_cycle_name: TextEdit::new(""),
+            new_cycle_start: TextEdit::new(""),
+            new_cycle_end: TextEdit::new(""),
             selected_doc_id: None,
             doc_mode: DocMode::Preview,
             doc_title_edit: TextEdit::new(""),
@@ -422,6 +435,32 @@ impl AppState {
         {
             0
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn outbox_items(&self) -> &[QueuedMutation] {
+        &self.outbox
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_outbox(&mut self) {
+        self.outbox.clear();
+        save_outbox(&self.outbox);
+        self.status_message = Some("Outbox cleared".to_owned());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn retry_outbox_now(&mut self) {
+        if self.outbox.is_empty() {
+            self.status_message = Some("Outbox is empty — all synced".to_owned());
+            return;
+        }
+        if !self.has_credentials() {
+            self.status_message = Some("Set server URL and token to sync".to_owned());
+            return;
+        }
+        self.status_message = Some(format!("Retrying {} queued change(s)…", self.outbox.len()));
+        self.flush_outbox();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -748,6 +787,10 @@ impl AppState {
             self.close_new_issue();
             return true;
         }
+        if self.view == View::Cycles {
+            self.set_view(View::Issues);
+            return true;
+        }
         if self.view == View::Issues && self.selected_issue_id.is_some() {
             self.selected_issue_id = None;
             return true;
@@ -765,7 +808,14 @@ impl AppState {
     }
 
     pub fn step_view(&mut self, delta: isize) -> bool {
-        let tabs = [View::Issues, View::Inbox, View::Documents, View::Prs, View::Settings];
+        let tabs = [
+            View::Issues,
+            View::Inbox,
+            View::Documents,
+            View::Prs,
+            View::Cycles,
+            View::Settings,
+        ];
         let idx = tabs.iter().position(|v| *v == self.view).unwrap_or(0) as isize;
         let next = (idx + delta).clamp(0, (tabs.len() - 1) as isize) as usize;
         if tabs[next] == self.view {
@@ -1417,14 +1467,16 @@ impl AppState {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let Some(project_id) = self
-                .active_project_id
-                .clone()
-                .or_else(|| self.projects.first().map(|p| p.id.clone()))
-            else {
-                self.error = Some("Create or sync a project before uploading documents.".to_owned());
-                return;
-            };
+            let images: Vec<PathBuf> = paths
+                .iter()
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(crate::models::is_image_filename)
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect();
             let supported: Vec<PathBuf> = paths
                 .iter()
                 .filter(|p| {
@@ -1440,16 +1492,61 @@ impl AppState {
                 })
                 .cloned()
                 .collect();
-            if supported.is_empty() {
-                self.error = Some("Drop .html, .mhtml, or .md files to upload.".to_owned());
+            if images.is_empty() && supported.is_empty() {
+                self.error = Some(
+                    "Drop images (.png, .jpg, .webp, .gif, .avif) or .html/.mhtml/.md files to upload."
+                        .to_owned(),
+                );
                 return;
             }
+            for path in images {
+                self.attach_image_file(path);
+            }
+            if supported.is_empty() {
+                return;
+            }
+            let Some(project_id) = self
+                .active_project_id
+                .clone()
+                .or_else(|| self.projects.first().map(|p| p.id.clone()))
+            else {
+                self.error = Some("Create or sync a project before uploading documents.".to_owned());
+                return;
+            };
             self.uploading_doc = true;
             self.status_message = Some(format!("Uploading {} file(s)…", supported.len()));
             for path in supported {
                 let pid = project_id.clone();
                 self.spawn(move |client| ApiEvent::DocumentUploaded(client.upload_document(&pid, &path)));
             }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_image_file(&mut self, path: PathBuf) {
+        let Some(filename) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+        else {
+            self.error = Some("Invalid image path.".to_owned());
+            return;
+        };
+        self.error = None;
+        self.status_message = Some(format!("Uploading {filename}…"));
+        self.spawn(move |client| ApiEvent::AttachmentUploaded(client.upload_attachment(&path)));
+    }
+
+    fn insert_attachment_markdown(&mut self, att: &AttachmentUploadResponse) {
+        let snippet = format!("\n![{}](/api/attachments/{})\n", att.filename, att.id);
+        if self.new_issue_open {
+            self.new_issue_body.text.push_str(&snippet);
+        } else if self.selected_doc_id.is_some()
+            && (self.view == View::Documents || self.doc_mode == DocMode::Edit)
+        {
+            self.doc_body_edit.text.push_str(&snippet);
+        } else if self.selected_issue_id.is_some() {
+            self.comment_draft.text.push_str(&snippet);
         }
     }
 
@@ -1834,6 +1931,37 @@ impl AppState {
                     self.uploading_doc = false;
                     self.error = Some(err);
                 }
+                ApiEvent::AttachmentUploaded(Ok(att)) => {
+                    self.insert_attachment_markdown(&att);
+                    self.status_message = Some("Image uploaded".to_owned());
+                }
+                ApiEvent::AttachmentUploaded(Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::CycleCreated(Ok(cycle)) => {
+                    self.status_message = Some(format!("Created cycle {}", cycle.name));
+                    if let Some(slot) = self.cycles.iter_mut().find(|c| c.id == cycle.id) {
+                        *slot = cycle;
+                    } else {
+                        self.cycles.push(cycle);
+                    }
+                }
+                ApiEvent::CycleCreated(Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::CycleRolledOver(Ok(cycle)) => {
+                    self.status_message =
+                        Some(format!("Rolled over unfinished issues into {}", cycle.name));
+                    if let Some(slot) = self.cycles.iter_mut().find(|c| c.id == cycle.id) {
+                        *slot = cycle;
+                    } else {
+                        self.cycles.push(cycle);
+                    }
+                    self.start_sync();
+                }
+                ApiEvent::CycleRolledOver(Err(err)) => {
+                    self.error = Some(err);
+                }
                 ApiEvent::DocumentContentLoaded(id, Ok(raw)) => {
                     if self.selected_doc_id.as_deref() == Some(id.as_str()) {
                         self.doc_raw_html = Some(raw);
@@ -2124,6 +2252,87 @@ impl AppState {
             .iter()
             .find(|cycle| cycle.id == id)
             .map(|cycle| cycle.name.clone())
+    }
+
+    pub fn cycles_for_active_project(&self) -> Vec<&Cycle> {
+        let mut cycles: Vec<&Cycle> = self
+            .cycles
+            .iter()
+            .filter(|cycle| match &self.active_project_id {
+                Some(pid) => &cycle.project_id == pid,
+                None => true,
+            })
+            .collect();
+        cycles.sort_by_key(|cycle| cycle.number);
+        cycles
+    }
+
+    pub fn cycle_issue_counts(&self, cycle_id: &str) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut done = 0usize;
+        for issue in &self.issues {
+            if issue.cycle_id.as_deref() == Some(cycle_id) {
+                total += 1;
+                if issue.status == "done" {
+                    done += 1;
+                }
+            }
+        }
+        (done, total)
+    }
+
+    pub fn create_cycle_from_form(&mut self) {
+        let name = self.new_cycle_name.text.trim().to_owned();
+        let starts_at = self.new_cycle_start.text.trim().to_owned();
+        let ends_at = self.new_cycle_end.text.trim().to_owned();
+        if name.is_empty() {
+            self.error = Some("Cycle name is required.".to_owned());
+            return;
+        }
+        if starts_at.is_empty() || ends_at.is_empty() {
+            self.error = Some("Cycle start and end dates are required.".to_owned());
+            return;
+        }
+        let Some(project_id) = self
+            .active_project_id
+            .clone()
+            .or_else(|| self.projects.first().map(|p| p.id.clone()))
+        else {
+            self.error = Some("Create or sync a project first.".to_owned());
+            return;
+        };
+        let input = CreateCycleInput {
+            project_id,
+            name,
+            starts_at,
+            ends_at,
+        };
+        self.new_cycle_name = TextEdit::new("");
+        self.new_cycle_start = TextEdit::new("");
+        self.new_cycle_end = TextEdit::new("");
+        self.error = None;
+        self.status_message = Some("Creating cycle…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| ApiEvent::CycleCreated(client.create_cycle(&input)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::CycleCreated(client.create_cycle(&input).await) });
+        }
+    }
+
+    pub fn rollover_cycle_by_id(&mut self, id: String) {
+        self.error = None;
+        self.status_message = Some("Rolling over unfinished issues…".to_owned());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| ApiEvent::CycleRolledOver(client.rollover_cycle(&id)));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                ApiEvent::CycleRolledOver(client.rollover_cycle(&id).await)
+            });
+        }
     }
 
     pub fn cycle_issue_cycle_by_id(&mut self, id: impl AsRef<str>) {

@@ -41,6 +41,25 @@ impl QueuedMutation {
             QueuedMutation::DeleteDocument(id) => client.delete_document(id),
         }
     }
+
+    pub fn summary(&self) -> String {
+        match self {
+            QueuedMutation::CreateIssue(input) => format!("Create issue: {}", input.title),
+            QueuedMutation::UpdateIssue { id, input } => match &input.status {
+                Some(status) => format!("Update issue {id} → {status}"),
+                None => format!("Update issue {id}"),
+            },
+            QueuedMutation::AddComment { issue_id, body_md } => {
+                let preview: String = body_md.chars().take(40).collect();
+                format!("Comment on {issue_id}: {preview}")
+            }
+            QueuedMutation::CreateDocument(input) => {
+                format!("Create document: {}", input.title)
+            }
+            QueuedMutation::DeleteIssue(id) => format!("Delete issue {id}"),
+            QueuedMutation::DeleteDocument(id) => format!("Delete document {id}"),
+        }
+    }
 }
 
 /// True for connection/transport failures and non-4xx HTTP failures.

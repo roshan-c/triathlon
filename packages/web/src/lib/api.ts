@@ -24,6 +24,9 @@ import type {
   PrDetailResponse,
   Project,
   PullRequest,
+  PushConfigResponse,
+  PushSubscribeInput,
+  PushTestResponse,
   SearchHit,
   SubmitPrReviewInput,
   SyncResponse,
@@ -260,6 +263,22 @@ export function deleteProject(projectId: string): Promise<void> {
 
 export function getGitHubAppInfo(): Promise<GitHubAppInfoResponse> {
   return requestJson<GitHubAppInfoResponse>("/api/github/app", getInit());
+}
+
+export function getPushConfig(): Promise<PushConfigResponse> {
+  return requestJson<PushConfigResponse>("/api/push/config", getInit());
+}
+
+export function subscribePush(input: PushSubscribeInput): Promise<void> {
+  return requestVoid("/api/push/subscribe", jsonInit("POST", JSON.stringify(input)));
+}
+
+export function unsubscribePush(endpoint: string): Promise<void> {
+  return requestVoid("/api/push/subscribe", jsonInit("DELETE", JSON.stringify({ endpoint })));
+}
+
+export function sendTestPush(): Promise<PushTestResponse> {
+  return requestJson<PushTestResponse>("/api/push/test", jsonInit("POST", "{}"));
 }
 
 export function syncProjectGitHub(projectId: string): Promise<GitHubSyncBackfillResponse> {

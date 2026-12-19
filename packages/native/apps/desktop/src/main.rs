@@ -14,6 +14,9 @@ fn is_editing_text(s: &AppState) -> bool {
         || s.comment_draft.focused
         || s.new_issue_title.focused
         || s.new_issue_body.focused
+        || s.new_cycle_name.focused
+        || s.new_cycle_start.focused
+        || s.new_cycle_end.focused
         || s.doc_title_edit.focused
         || s.doc_body_edit.focused
         || s.server_url.focused
@@ -54,6 +57,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
         }
         if s.new_issue_open {
             s.new_issue_open = false;
+            return true;
+        }
+        if s.view == View::Cycles {
+            s.set_view(View::Issues);
             return true;
         }
         if s.view == View::Issues && s.selected_issue_id.is_some() {
@@ -184,5 +191,66 @@ mod tests {
         rt.invalidate();
         rt.frame(1.0 / 60.0);
         assert!(rt.find("palette-modal").is_some());
+    }
+
+    #[test]
+    fn desktop_cycles_view_and_outbox_inspector_render() {
+        use triathlon_core::offline::QueuedMutation;
+
+        let mut state = AppState::new();
+        state.apply_demo_scene();
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(state, view::view, (1200.0, 780.0), env);
+        rt.frame(0.0);
+
+        rt.state.set_view(View::Cycles);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("sb-cycles").is_some());
+        assert!(rt.find("cycles-scroll").is_some());
+        assert!(rt.find("cycle-cyc-1").is_some());
+        assert!(rt.find("cycle-status-cyc-1").is_some());
+        assert!(rt.find("cycle-progress-cyc-1").is_some());
+        assert!(rt.find("cycle-rollover-cyc-1").is_some());
+        assert!(rt.find("cycle-new-form").is_some());
+        assert!(rt.find("cycle-new-name").is_some());
+        assert!(rt.find("cycle-new-start").is_some());
+        assert!(rt.find("cycle-new-end").is_some());
+        assert!(rt.find("cycle-new-create").is_some());
+
+        rt.state.set_view(View::Settings);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("outbox-card").is_some());
+        assert!(rt.find("outbox-retry").is_some());
+        assert!(rt.find("outbox-clear").is_some());
+
+        rt.state.outbox.push(QueuedMutation::DeleteIssue("iss-9".to_owned()));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("outbox-item-0").is_some());
+    }
+
+    #[test]
+    fn desktop_attachment_upload_inserts_comment_markdown() {
+        use triathlon_core::models::AttachmentUploadResponse;
+        use triathlon_core::state::ApiEvent;
+
+        let mut state = AppState::new();
+        state.apply_demo_scene();
+        state.selected_issue_id = Some("iss-1".to_owned());
+        state.comment_draft = rune::TextEdit::new("Before");
+        state.apply_event(ApiEvent::AttachmentUploaded(Ok(AttachmentUploadResponse {
+            id: "att-2".to_owned(),
+            url: "/api/attachments/att-2".to_owned(),
+            filename: "diagram.jpg".to_owned(),
+            content_type: "image/jpeg".to_owned(),
+            byte_size: 2048,
+        })));
+        assert!(state.comment_draft.text.contains("![diagram.jpg](/api/attachments/att-2)"));
+        assert_eq!(state.status_message.as_deref(), Some("Image uploaded"));
     }
 }

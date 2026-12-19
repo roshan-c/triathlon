@@ -10,7 +10,8 @@ use rune_kit::{
     SegmentedControl, TextArea, TextInput,
 };
 use triathlon_core::models::{
-    Document, Issue, PRIORITIES, PullRequest, STATUSES, priority_label, status_label,
+    Document, Issue, PRIORITIES, PullRequest, STATUSES, cycle_date_range, cycle_status_label,
+    priority_label, status_label,
 };
 #[cfg(all(
     not(target_arch = "wasm32"),
@@ -44,6 +45,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         View::Inbox => inbox_view(s, &k),
         View::Documents => documents_view(s, &k),
         View::Prs => prs_view(s, &k),
+        View::Cycles => cycles_view(s, &k),
         View::Settings => settings_view(s, &k),
     };
 
@@ -95,6 +97,7 @@ fn sidebar_view(s: &AppState, k: &Kit) -> El {
     let issue_count = s.filtered_issues().len().to_string();
     let doc_count = s.filtered_documents().len().to_string();
     let pr_count = s.filtered_prs().len().to_string();
+    let cycle_count = s.cycles_for_active_project().len().to_string();
 
     let mut sb = Sidebar::new()
         .label("Workspace")
@@ -156,6 +159,16 @@ fn sidebar_view(s: &AppState, k: &Kit) -> El {
                 })
                 .build(k)
                 .key("sb-prs"),
+        )
+        .header(
+            SidebarRow::new("Cycles")
+                .icon(&ICON_REFRESH)
+                .detail(cycle_count)
+                .height(30.0)
+                .selected(s.view == View::Cycles)
+                .on_select(|s: &mut AppState, _| s.set_view(View::Cycles))
+                .build(k)
+                .key("sb-cycles"),
         )
         .footer(
             SidebarRow::new("Settings")
@@ -246,6 +259,7 @@ fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
             }
         }
         View::Settings => "Settings".to_owned(),
+        View::Cycles => "Cycles".to_owned(),
     };
 
     let live_dot = el()
@@ -1257,6 +1271,215 @@ fn pr_row(pr: &PullRequest, k: &Kit) -> El {
         )
 }
 
+fn cycles_view(s: &AppState, k: &Kit) -> El {
+    let mut root = col().w_full().h_full().fill(k.c.bg_base);
+    if let Some(banner) = error_banner(s, k) {
+        root = root.child(banner);
+    }
+
+    let cycles = s.cycles_for_active_project();
+    let mut list = col().key("cycles-list").w_full().gap(12.0);
+    if cycles.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .py(40.0)
+                .items_center()
+                .gap(6.0)
+                .child(text("No cycles yet").font(k.ty.ui_medium).color(k.c.text_muted))
+                .child(
+                    text("Create a cycle below to group issues into a sprint.")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    }
+    for cycle in &cycles {
+        let cycle = *cycle;
+        let (done, total) = s.cycle_issue_counts(&cycle.id);
+        let badge_color = cycle_status_color(&cycle.status, k);
+        let show_rollover = !matches!(cycle.status.as_str(), "completed" | "done");
+        let mut card = col()
+            .key(format!("cycle-{}", cycle.id))
+            .w_full()
+            .padding(16.0)
+            .gap(10.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .items_center()
+                            .child(
+                                text(cycle.name.clone())
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                el()
+                                    .key(format!("cycle-status-{}", cycle.id))
+                                    .px(8.0)
+                                    .py(2.0)
+                                    .radius(999.0)
+                                    .fill(k.c.layer_02)
+                                    .border(1.0, badge_color)
+                                    .child(
+                                        text(cycle_status_label(&cycle.status))
+                                            .font(k.ty.small)
+                                            .color(badge_color),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        text(cycle_date_range(&cycle.starts_at, &cycle.ends_at))
+                            .font(k.ty.small.mono())
+                            .color(k.c.text_muted),
+                    ),
+            )
+            .child(
+                row()
+                    .key(format!("cycle-progress-{}", cycle.id))
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .child(cycle_progress_bar(done, total, k).grow(1.0))
+                    .child(
+                        text(format!("{} / {} issues", done, total))
+                            .font(k.ty.small.mono())
+                            .color(k.c.text_muted),
+                    ),
+            );
+        if show_rollover {
+            let rollover_id = cycle.id.clone();
+            card = card.child(
+                row()
+                    .w_full()
+                    .justify_end()
+                    .child(
+                        Button::new("Rollover Unfinished")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut AppState| {
+                                s.rollover_cycle_by_id(rollover_id.clone())
+                            })
+                            .build(k)
+                            .key(format!("cycle-rollover-{}", cycle.id)),
+                    ),
+            );
+        }
+        list = list.child(card);
+    }
+
+    let form = col()
+        .key("cycle-new-form")
+        .w_full()
+        .padding(16.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .child(text("New Cycle").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(
+            TextInput::new(&s.new_cycle_name)
+                .placeholder("Cycle name (e.g. Sprint 26)")
+                .width(None)
+                .on_edit(|s: &mut AppState| &mut s.new_cycle_name)
+                .build(k)
+                .w_full()
+                .key("cycle-new-name"),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    TextInput::new(&s.new_cycle_start)
+                        .placeholder("Starts (2026-12-22T09:00:00Z)")
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.new_cycle_start)
+                        .build(k)
+                        .grow(1.0)
+                        .key("cycle-new-start"),
+                )
+                .child(
+                    TextInput::new(&s.new_cycle_end)
+                        .placeholder("Ends (2027-01-05T09:00:00Z)")
+                        .width(None)
+                        .on_edit(|s: &mut AppState| &mut s.new_cycle_end)
+                        .on_submit(|s: &mut AppState, _| s.create_cycle_from_form())
+                        .build(k)
+                        .grow(1.0)
+                        .key("cycle-new-end"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .child(
+                    Button::new("Create Cycle")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.create_cycle_from_form())
+                        .build(k)
+                        .key("cycle-new-create"),
+                ),
+        );
+
+    let inner = col()
+        .w_full()
+        .max_w(780.0)
+        .gap(14.0)
+        .child(list)
+        .child(form);
+    root.child(
+        col()
+            .key("cycles-scroll")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(col().w_full().padding(24.0).items_center().child(inner)),
+    )
+}
+
+fn cycle_status_color(status: &str, k: &Kit) -> Color {
+    match status {
+        "active" => theme::status_color("done"),
+        "upcoming" => theme::status_color("in_review"),
+        "completed" | "done" => k.c.text_muted,
+        _ => k.c.text_faint,
+    }
+}
+
+fn cycle_progress_bar(done: usize, total: usize, k: &Kit) -> El {
+    let mut track = row().h(6.0).radius(3.0).fill(k.c.layer_02);
+    if total > 0 {
+        if done > 0 {
+            track = track.child(
+                el()
+                    .h(6.0)
+                    .grow(done as f32)
+                    .radius(3.0)
+                    .fill(theme::status_color("done")),
+            );
+        }
+        if done < total {
+            track = track.child(el().h(6.0).grow((total - done) as f32));
+        }
+    }
+    track
+}
+
 fn settings_view(s: &AppState, k: &Kit) -> El {
     let mut stack = col().w_full().max_w(640.0).gap(16.0);
 
@@ -1375,6 +1598,70 @@ fn settings_view(s: &AppState, k: &Kit) -> El {
             conn_card = conn_card.child(text(msg.clone()).font(k.ty.small).color(k.c.text_faint));
         }
         stack = stack.child(conn_card);
+    }
+
+    // Offline Outbox inspector card
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut outbox_card = col()
+            .key("outbox-card")
+            .w_full()
+            .padding(18.0)
+            .gap(10.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(text("Offline Outbox").font(k.ty.ui_medium).color(k.c.text_base));
+        let items = s.outbox_items();
+        if items.is_empty() {
+            outbox_card = outbox_card
+                .child(text("All synced — 0 queued").font(k.ty.small).color(k.c.text_muted));
+        } else {
+            outbox_card = outbox_card.child(
+                text(format!("{} queued change(s)", items.len()))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            );
+            for (idx, item) in items.iter().enumerate() {
+                outbox_card = outbox_card.child(
+                    row()
+                        .key(format!("outbox-item-{idx}"))
+                        .w_full()
+                        .py(4.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .fill(k.c.layer_02)
+                        .child(
+                            text(item.summary())
+                                .font(k.ty.small.mono())
+                                .color(k.c.text_muted),
+                        ),
+                );
+            }
+        }
+        outbox_card = outbox_card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    Button::new("Retry Sync Now")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.retry_outbox_now())
+                        .build(k)
+                        .key("outbox-retry"),
+                )
+                .child(
+                    Button::new("Clear Queue")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.clear_outbox())
+                        .build(k)
+                        .key("outbox-clear"),
+                ),
+        );
+        stack = stack.child(outbox_card);
     }
 
     // 2. Projects & GitHub Sync card

@@ -1,5 +1,13 @@
 # Changelog
 
+## v4.2.0 — Web Push, Native Cycles & Distribution
+
+- **Web Push Notifications (`packages/server`, `packages/web`):** D1 `0004_push_subscriptions.sql`, Cloudflare Workers Web Crypto VAPID signing + RFC 8291 encryption on new Inbox items, Service Worker (`sw.js`), and Settings UI toggle + test push.
+- **Native Cycles View & Outbox Inspector (`packages/native`):** Full Cycles view (progress bars + 1-click Rollover) and Offline Outbox inspector (Retry / Clear Queue) on both iOS and macOS.
+- **Native Image Attachments (`packages/native`):** Drop images into Issues, Comments, or Docs on native desktop/iOS to upload to R2 (`/api/attachments`) and insert Markdown links automatically.
+- **Native In-App `WKWebView` HTML/MHTML Viewer:** Embedded `WKWebView` via Rune's `NativeView` + pure-Rust MHTML parser with responsive viewport and strict CSP on iOS and macOS.
+- **Easy Distribution (`packages/cli`, `packaging/homebrew`):** Publish-ready `@triathlon/cli` npm package metadata, standalone `tri.mjs` bundler, and Homebrew Formula (`Formula/tri.rb`) + Cask (`Casks/triathlon.rb`).
+
 ## v4.1.0 — Cycles, Inbox, Demo & Attachments
 
 - **Cycles & Rollover (`packages/server`, `packages/web`):** Plan sprints with active/upcoming/completed cycles, progress bars, and one-click rollover of unfinished issues into the next cycle.

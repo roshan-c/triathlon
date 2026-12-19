@@ -1,5 +1,6 @@
 import { Effect, Schema } from "effect";
 import { Hono } from "hono";
+import type { Context } from "hono";
 
 import {
   ConflictError,
@@ -15,6 +16,8 @@ import {
   MergePrInput,
   NotFoundError,
   PrState,
+  PushSubscribeInput,
+  PushUnsubscribeInput,
   RolloverCycleInput,
   StorageError,
   SubmitPrReviewInput,
@@ -27,7 +30,14 @@ import {
   ValidationError,
 } from "@triathlon/protocol";
 
-import type { DocumentFormat, EntityType, Issue, Project, PullRequest } from "@triathlon/protocol";
+import type {
+  DocumentFormat,
+  EntityType,
+  InboxItem,
+  Issue,
+  Project,
+  PullRequest,
+} from "@triathlon/protocol";
 import type { Env } from "./env.ts";
 
 import {
@@ -51,6 +61,14 @@ import {
 import type { AuthContext } from "./auth.ts";
 import { gitHubAppForEnv, processGitHubWebhook, verifyWebhookSignature } from "./github.ts";
 import { handleMcpRequest } from "./mcp.ts";
+import {
+  deletePushSubscription,
+  pushConfigForEnv,
+  savePushSubscription,
+  sendInboxPushNotification,
+  sendTestPushNotification,
+} from "./push.ts";
+import type { PushSendStats } from "./push.ts";
 import type { MutationResult, RepoError, TriRepoService } from "./repo.ts";
 import { triRepoForDb } from "./repo.ts";
 import { publishDelta } from "./sync-hub.ts";
@@ -94,6 +112,8 @@ type AppRequestSchema =
   | typeof RolloverCycleInput
   | typeof CreateIssueRelationInput
   | typeof CreateDocumentInput
+  | typeof PushSubscribeInput
+  | typeof PushUnsubscribeInput
   | typeof LinkDocumentIssueInput
   | typeof UpdateDocumentInput
   | typeof SubmitPrReviewInput
@@ -366,6 +386,36 @@ const reviewStateForEvent = (event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT") =
   }
 
   return "commented";
+};
+
+const decodePushUnsubscribe = async (c: Context<AppEnv>): Promise<PushUnsubscribeInput> => {
+  const text = (await c.req.text()).trim();
+
+  if (text.length > 0) {
+    return decodeJson(text, PushUnsubscribeInput);
+  }
+
+  const queryEndpoint = c.req.query("endpoint");
+
+  if (queryEndpoint !== undefined && queryEndpoint.length > 0) {
+    return { endpoint: queryEndpoint };
+  }
+
+  throw new ValidationError({
+    message: "Push subscription endpoint is required",
+    field: "endpoint",
+  });
+};
+
+const pushInBackground = (c: Context<AppEnv>, task: Promise<PushSendStats>): void => {
+  const settled = task.catch(() => undefined);
+
+  try {
+    c.executionCtx.waitUntil(settled);
+  } catch {
+    // Test requests do not always provide an ExecutionContext; fire-and-forget is enough.
+    void settled;
+  }
 };
 
 export const createApp = () => {
@@ -657,6 +707,60 @@ export const createApp = () => {
     const stub = c.env.SYNC_HUB.get(id);
 
     return stub.fetch(c.req.raw);
+  });
+
+  app.get("/api/push/config", (c) => c.json(pushConfigForEnv(c.env)));
+
+  app.post("/api/push/subscribe", async (c) => {
+    const input = decodeJson(await c.req.text(), PushSubscribeInput);
+    const endpoint = input.endpoint.trim();
+    const p256dh = input.keys.p256dh.trim();
+    const auth = input.keys.auth.trim();
+
+    if (endpoint.length === 0 || p256dh.length === 0 || auth.length === 0) {
+      throw new ValidationError({
+        message: "Push subscription endpoint and keys are required",
+        field: "endpoint",
+      });
+    }
+
+    await savePushSubscription(
+      c.env.DB,
+      { endpoint, keys: { p256dh, auth } },
+      c.req.header("user-agent") ?? "",
+    );
+
+    return c.json({ ok: true });
+  });
+
+  app.delete("/api/push/subscribe", async (c) => {
+    const input = await decodePushUnsubscribe(c);
+
+    await deletePushSubscription(c.env.DB, input.endpoint);
+
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/push/unsubscribe", async (c) => {
+    const input = await decodePushUnsubscribe(c);
+
+    await deletePushSubscription(c.env.DB, input.endpoint);
+
+    return c.json({ ok: true });
+  });
+
+  app.delete("/api/push/unsubscribe", async (c) => {
+    const input = await decodePushUnsubscribe(c);
+
+    await deletePushSubscription(c.env.DB, input.endpoint);
+
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/push/test", async (c) => {
+    const stats = await sendTestPushNotification(c.env);
+
+    return c.json(stats);
   });
 
   app.get("/api/projects", async (c) => {
@@ -1501,7 +1605,17 @@ export const createApp = () => {
 
     const eventName = c.req.header("x-github-event") ?? "";
     const repo = triRepoForDb(c.env.DB);
-    const result = await runEffect(processGitHubWebhook(repo, eventName, payloadText));
+    const createdInboxItems: InboxItem[] = [];
+
+    const result = await runEffect(
+      processGitHubWebhook(repo, eventName, payloadText, (item) => {
+        createdInboxItems.push(item);
+      }),
+    );
+
+    for (const item of createdInboxItems) {
+      pushInBackground(c, sendInboxPushNotification(c.env, item));
+    }
 
     return c.json({ ok: true, handled: result.handled, event: result.event });
   });

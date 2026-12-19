@@ -11,5 +11,8 @@ export interface Env {
   readonly GITHUB_APP_ID?: string;
   readonly GITHUB_APP_PRIVATE_KEY?: string;
   readonly GITHUB_WEBHOOK_SECRET?: string;
+  readonly VAPID_PUBLIC_KEY?: string;
+  readonly VAPID_PRIVATE_KEY?: string;
+  readonly VAPID_SUBJECT?: string;
   readonly DEV_BYPASS_AUTH?: string;
 }

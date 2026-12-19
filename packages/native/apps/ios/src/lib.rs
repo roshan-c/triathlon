@@ -259,4 +259,77 @@ mod tests {
         assert!(rt.find("rel-rel-1").is_some());
         assert!(rt.find("nav-share").is_some());
     }
+
+    #[test]
+    fn ios_cycles_view_renders_with_progress_rollover_form_and_back() {
+        let mut state = AppState::new();
+        state.apply_demo_scene();
+        state.set_view(View::Cycles);
+        let mut rt = Runtime::new(state, view::view, (393.0, 852.0), Env::new(true, 3.0));
+        rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+        rt.frame(0.0);
+
+        assert!(rt.find("ios-cycles-scroll").is_some());
+        assert!(rt.find("cycle-cyc-1").is_some());
+        assert!(rt.find("cycle-status-cyc-1").is_some());
+        assert!(rt.find("cycle-progress-cyc-1").is_some());
+        assert!(rt.find("cycle-rollover-cyc-1").is_some());
+        assert!(rt.find("cycle-new-form").is_some());
+        assert!(rt.find("cycle-new-name").is_some());
+        assert!(rt.find("cycle-new-start").is_some());
+        assert!(rt.find("cycle-new-end").is_some());
+        assert!(rt.find("cycle-new-create").is_some());
+        assert!(rt.find("nav-back").is_some());
+
+        assert!(rt.state.go_back());
+        assert_eq!(rt.state.view, View::Issues);
+    }
+
+    #[test]
+    fn ios_settings_outbox_inspector_renders_queued_mutations() {
+        use triathlon_core::offline::QueuedMutation;
+
+        let mut state = AppState::new();
+        state.apply_demo_scene();
+        state.set_view(View::Settings);
+        let mut rt = Runtime::new(state, view::view, (393.0, 852.0), Env::new(true, 3.0));
+        rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+        rt.frame(0.0);
+
+        assert!(rt.find("ios-outbox-card").is_some());
+        assert!(rt.find("ios-outbox-retry").is_some());
+        assert!(rt.find("ios-outbox-clear").is_some());
+
+        rt.state.outbox.push(QueuedMutation::DeleteIssue("iss-9".to_owned()));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("ios-outbox-item-0").is_some());
+    }
+
+    #[test]
+    fn ios_attachment_upload_inserts_markdown_and_shows_toast() {
+        use triathlon_core::models::AttachmentUploadResponse;
+        use triathlon_core::state::{ApiEvent, DocMode};
+
+        let mut state = AppState::new();
+        state.apply_demo_scene();
+        state.set_view(View::Documents);
+        state.open_document("doc-1".to_owned());
+        state.doc_mode = DocMode::Edit;
+        state.apply_event(ApiEvent::AttachmentUploaded(Ok(AttachmentUploadResponse {
+            id: "att-1".to_owned(),
+            url: "/api/attachments/att-1".to_owned(),
+            filename: "shot.png".to_owned(),
+            content_type: "image/png".to_owned(),
+            byte_size: 1234,
+        })));
+
+        assert!(state.doc_body_edit.text.contains("![shot.png](/api/attachments/att-1)"));
+        assert_eq!(state.status_message.as_deref(), Some("Image uploaded"));
+
+        let mut rt = Runtime::new(state, view::view, (393.0, 852.0), Env::new(true, 3.0));
+        rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+        rt.frame(0.0);
+        assert!(rt.find("ios-toast").is_some());
+    }
 }

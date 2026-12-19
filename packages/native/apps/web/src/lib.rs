@@ -12,6 +12,9 @@ fn is_editing_text(s: &AppState) -> bool {
         || s.comment_draft.focused
         || s.new_issue_title.focused
         || s.new_issue_body.focused
+        || s.new_cycle_name.focused
+        || s.new_cycle_start.focused
+        || s.new_cycle_end.focused
         || s.doc_title_edit.focused
         || s.doc_body_edit.focused
         || s.server_url.focused
@@ -52,6 +55,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
         }
         if s.new_issue_open {
             s.close_new_issue();
+            return true;
+        }
+        if s.view == View::Cycles {
+            s.set_view(View::Issues);
             return true;
         }
         if s.view == View::Issues && s.selected_issue_id.is_some() {

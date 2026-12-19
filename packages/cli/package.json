@@ -1,14 +1,37 @@
 {
   "name": "@triathlon/cli",
-  "version": "4.0.0",
-  "private": true,
+  "version": "4.1.0",
+  "description": "Command-line client for Triathlon issues, cycles, inbox, docs, metrics, and MCP.",
+  "keywords": [
+    "cli",
+    "cloudflare",
+    "issues",
+    "linear",
+    "mcp",
+    "triathlon"
+  ],
+  "homepage": "https://github.com/roshan-c/triathlon#readme",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/roshan-c/triathlon.git",
+    "directory": "packages/cli"
+  },
   "bin": {
     "tri": "./dist/index.js"
   },
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "tsc -p tsconfig.build.json",
+    "bundle": "node scripts/bundle.mjs"
   },
   "dependencies": {
     "@triathlon/protocol": "workspace:*",

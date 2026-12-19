@@ -179,6 +179,16 @@ pub struct SyncResponse {
     pub inbox: Vec<InboxItem>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentUploadResponse {
+    pub id: String,
+    pub url: String,
+    pub filename: String,
+    pub content_type: String,
+    pub byte_size: i64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
@@ -431,4 +441,38 @@ pub fn format_bytes(bytes: Option<i64>) -> String {
     } else {
         format!("{:.2} MB", b as f64 / (1024.0 * 1024.0))
     }
+}
+
+pub fn is_image_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif")
+}
+
+pub fn image_content_type(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    match lower.rsplit('.').next().unwrap_or("") {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn cycle_status_label(status: &str) -> &'static str {
+    match status {
+        "active" => "Active",
+        "upcoming" => "Upcoming",
+        "completed" | "done" => "Completed",
+        "canceled" => "Canceled",
+        _ => "Planned",
+    }
+}
+
+pub fn cycle_date_range(starts_at: &str, ends_at: &str) -> String {
+    let start = starts_at.get(..10).unwrap_or(starts_at);
+    let end = ends_at.get(..10).unwrap_or(ends_at);
+    format!("{start} → {end}")
 }

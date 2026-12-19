@@ -334,3 +334,49 @@ export type Attachment = Schema.Schema.Type<typeof Attachment>;
 export const AttachmentUploadResponse = Attachment;
 
 export type AttachmentUploadResponse = Schema.Schema.Type<typeof AttachmentUploadResponse>;
+
+export const PushConfigResponse = Schema.Struct({
+  enabled: Schema.Boolean,
+  publicKey: Schema.NullOr(Schema.String),
+});
+
+export type PushConfigResponse = Schema.Schema.Type<typeof PushConfigResponse>;
+
+export const PushSubscriptionKeys = Schema.Struct({
+  p256dh: Schema.String,
+  auth: Schema.String,
+});
+
+export type PushSubscriptionKeys = Schema.Schema.Type<typeof PushSubscriptionKeys>;
+
+export const PushSubscribeInput = Schema.Struct({
+  endpoint: Schema.String,
+  keys: PushSubscriptionKeys,
+});
+
+export type PushSubscribeInput = Schema.Schema.Type<typeof PushSubscribeInput>;
+
+export const PushSubscriptionInput = PushSubscribeInput;
+
+export type PushSubscriptionInput = Schema.Schema.Type<typeof PushSubscriptionInput>;
+
+export const PushUnsubscribeInput = Schema.Struct({
+  endpoint: Schema.String,
+});
+
+export type PushUnsubscribeInput = Schema.Schema.Type<typeof PushUnsubscribeInput>;
+
+export const PushSubscribeResponse = Schema.Struct({
+  ok: Schema.Boolean,
+});
+
+export type PushSubscribeResponse = Schema.Schema.Type<typeof PushSubscribeResponse>;
+
+export const PushTestResponse = Schema.Struct({
+  ok: Schema.Boolean,
+  sent: Schema.Number,
+  failed: Schema.Number,
+  removed: Schema.Number,
+});
+
+export type PushTestResponse = Schema.Schema.Type<typeof PushTestResponse>;

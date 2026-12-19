@@ -1,10 +1,13 @@
 import {
+  Bell,
+  BellOff,
   Check,
   Copy,
   ExternalLink,
   KeyRound,
   Plus,
   RefreshCw,
+  Send,
   ShieldCheck,
   Trash2,
   X,
@@ -17,6 +20,7 @@ import type {
   GitHubAppInfoResponse,
   GitHubInstalledRepo,
   Project,
+  PushConfigResponse,
 } from "@triathlon/protocol";
 import * as api from "../lib/api";
 import { formatDateTime, formatRelativeTime, initials } from "../lib/format";
@@ -273,6 +277,298 @@ function ProjectForm({
         </button>
       </div>
     </form>
+  );
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const normalized = (base64String + padding).replaceAll("-", "+").replaceAll("_", "/");
+  const binary = atob(normalized);
+  const output = new Uint8Array(new ArrayBuffer(binary.length));
+
+  for (let index = 0; index < binary.length; index += 1) {
+    output[index] = binary.charCodeAt(index);
+  }
+
+  return output;
+}
+
+function pushSupportAvailable(): boolean {
+  return "Notification" in window && "serviceWorker" in navigator && "PushManager" in window;
+}
+
+function permissionLabel(permission: string): string {
+  if (permission === "granted") return "Allowed";
+
+  if (permission === "denied") return "Blocked";
+
+  if (permission === "default") return "Not requested";
+
+  return "Unsupported";
+}
+
+function PushNotificationsSection() {
+  const supported = pushSupportAvailable();
+  const [config, setConfig] = useState<PushConfigResponse | null>(null);
+
+  const [permission, setPermission] = useState<string>(() =>
+    supported ? Notification.permission : "unsupported",
+  );
+
+  const [subscribed, setSubscribed] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+
+    try {
+      const nextConfig = await api.getPushConfig();
+
+      setConfig(nextConfig);
+
+      if (supported) {
+        setPermission(Notification.permission);
+
+        const registration = await navigator.serviceWorker.getRegistration();
+
+        const subscription =
+          registration === undefined ? null : await registration.pushManager.getSubscription();
+
+        setSubscribed(subscription !== null);
+      }
+
+      setError(null);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setLoading(false);
+    }
+  }, [supported]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  async function handleEnable() {
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+
+    try {
+      if (!supported) {
+        throw new Error("Push notifications are not supported in this browser.");
+      }
+
+      let activeConfig = config;
+
+      if (activeConfig === null || !activeConfig.enabled || activeConfig.publicKey === null) {
+        activeConfig = await api.getPushConfig();
+        setConfig(activeConfig);
+      }
+
+      if (!activeConfig.enabled || activeConfig.publicKey === null) {
+        throw new Error(
+          "Push notifications are not configured on the server (missing VAPID keys).",
+        );
+      }
+
+      const permissionResult =
+        Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+
+      setPermission(Notification.permission);
+
+      if (permissionResult !== "granted") {
+        throw new Error("Notification permission was not granted.");
+      }
+
+      const registration = await navigator.serviceWorker.getRegistration();
+
+      if (registration === undefined) {
+        throw new Error("Service worker is not registered yet. Reload the page and try again.");
+      }
+
+      let subscription = await registration.pushManager.getSubscription();
+
+      if (subscription === null) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(activeConfig.publicKey),
+        });
+      }
+
+      const subscriptionJson = subscription.toJSON();
+      const p256dh = subscriptionJson.keys?.p256dh;
+      const auth = subscriptionJson.keys?.auth;
+
+      if (p256dh === undefined || auth === undefined) {
+        throw new Error("Browser did not return push subscription keys.");
+      }
+
+      await api.subscribePush({ endpoint: subscription.endpoint, keys: { p256dh, auth } });
+
+      setSubscribed(true);
+      setPermission(Notification.permission);
+      setMessage("Push notifications enabled.");
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDisable() {
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+
+    try {
+      if (!supported) return;
+
+      const registration = await navigator.serviceWorker.getRegistration();
+
+      const subscription =
+        registration === undefined ? null : await registration.pushManager.getSubscription();
+
+      if (subscription !== null) {
+        await api.unsubscribePush(subscription.endpoint);
+        await subscription.unsubscribe();
+      }
+
+      setSubscribed(false);
+      setMessage("Push notifications disabled.");
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTest() {
+    setBusy(true);
+    setError(null);
+    setMessage(null);
+
+    try {
+      const result = await api.sendTestPush();
+
+      if (result.sent > 0) {
+        setMessage(
+          `Sent ${result.sent} test notification${result.sent === 1 ? "" : "s"}${
+            result.failed > 0 ? ` (${result.failed} failed)` : ""
+          }.`,
+        );
+      } else {
+        setMessage(
+          result.failed > 0
+            ? `Test push failed for ${result.failed} subscription${result.failed === 1 ? "" : "s"}.`
+            : "No push subscriptions registered. Enable push notifications first.",
+        );
+      }
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const serverStatus =
+    config === null ? "Loading…" : config.enabled ? "Configured" : "Not configured";
+
+  return (
+    <section>
+      <div className="mb-3">
+        <h2 className="flex items-center gap-1.5 text-[13px] font-semibold text-fg">
+          <Bell size={14} />
+          Push Notifications
+        </h2>
+        <p className="text-[11.5px] text-muted">
+          Get browser notifications when new inbox items arrive from GitHub webhooks.
+        </p>
+      </div>
+
+      <div className="card flex flex-col gap-3 p-4">
+        <div className="grid gap-2 text-[11.5px] sm:grid-cols-3">
+          <div className="rounded-md border border-line bg-panel px-3 py-2">
+            <div className="text-[10px] uppercase tracking-wide text-dim">Permission</div>
+            <div className="mt-0.5 font-medium text-fg">
+              {permissionLabel(supported ? permission : "unsupported")}
+            </div>
+          </div>
+          <div className="rounded-md border border-line bg-panel px-3 py-2">
+            <div className="text-[10px] uppercase tracking-wide text-dim">Subscription</div>
+            <div className="mt-0.5 font-medium text-fg">
+              {subscribed ? "Subscribed" : "Not subscribed"}
+            </div>
+          </div>
+          <div className="rounded-md border border-line bg-panel px-3 py-2">
+            <div className="text-[10px] uppercase tracking-wide text-dim">Server</div>
+            <div className="mt-0.5 font-medium text-fg">{serverStatus}</div>
+          </div>
+        </div>
+
+        {!supported && (
+          <div className="rounded-md border border-line bg-elevated px-3 py-2 text-[11px] text-muted">
+            This browser does not support Web Push notifications.
+          </div>
+        )}
+
+        {supported && config !== null && !config.enabled && (
+          <div className="rounded-md border border-line bg-elevated px-3 py-2 text-[11px] text-muted">
+            Push notifications are disabled on the server. Configure VAPID_PUBLIC_KEY and
+            VAPID_PRIVATE_KEY to enable them.
+          </div>
+        )}
+
+        {message !== null && (
+          <div className="rounded-md border border-accent/40 bg-accent-soft px-3 py-2 text-[11px] text-fg">
+            {message}
+          </div>
+        )}
+
+        {error !== null && (
+          <div className="rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-[11px] text-danger">
+            {error}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          {subscribed ? (
+            <button
+              type="button"
+              className="btn btn-secondary h-8"
+              disabled={busy || loading}
+              onClick={() => void handleDisable()}
+            >
+              <BellOff size={13} />
+              {busy ? "Working…" : "Disable Push Notifications"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary h-8"
+              disabled={busy || loading || !supported || config?.enabled !== true}
+              onClick={() => void handleEnable()}
+            >
+              <Bell size={13} />
+              {busy ? "Working…" : "Enable Push Notifications"}
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-secondary h-8"
+            disabled={busy || loading || !supported || config?.enabled !== true}
+            onClick={() => void handleTest()}
+          >
+            <Send size={13} />
+            Send Test Notification
+          </button>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -702,6 +998,8 @@ export function SettingsView() {
         </section>
 
         <TokensSection />
+
+        <PushNotificationsSection />
       </div>
     </div>
   );

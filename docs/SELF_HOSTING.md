@@ -163,7 +163,29 @@ tri pull
 
 ---
 
-## 7. Optional: Deploy the Rune WebAssembly Build (`/rune/`)
+## 7. Optional: Enable Web Push Notifications
+
+Inbox Web Push notifications are optional. Without VAPID keys, the rest of Triathlon works normally and push subscriptions are disabled.
+
+Generate a VAPID key pair (for example with `npx web-push generate-vapid-keys`), then add these Worker secrets:
+
+```ini
+VAPID_PUBLIC_KEY=<public-key>
+VAPID_PRIVATE_KEY=<private-key>
+VAPID_SUBJECT=mailto:you@example.com
+```
+
+Upload them together with your other secrets:
+
+```sh
+pnpm exec cf workers secrets bulk-edit triathlon --from-file packages/server/.dev.vars
+```
+
+`VAPID_SUBJECT` must be a `mailto:` URI or an `https://` URL that identifies the sender.
+
+---
+
+## 8. Optional: Deploy the Rune WebAssembly Build (`/rune/`)
 
 To serve the experimental Rune WASM build at `https://<your-domain>/rune/`:
 

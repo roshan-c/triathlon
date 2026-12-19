@@ -11,7 +11,7 @@ use rune_kit::{
 };
 use triathlon_core::models::{
     Document, InboxItem, Issue, IssueRelation, PRIORITIES, PullRequest, STATUSES,
-    priority_label, status_label,
+    cycle_date_range, cycle_status_label, priority_label, status_label,
 };
 #[cfg(not(any(target_os = "ios", target_os = "macos")))]
 use triathlon_core::models::format_bytes;
@@ -32,6 +32,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         View::Inbox => inbox_tab(s, &k),
         View::Documents => documents_tab(s, &k),
         View::Prs => prs_tab(s, &k),
+        View::Cycles => cycles_tab(s, &k),
         View::Settings => settings_tab(s, &k),
     };
 
@@ -54,7 +55,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             if d.phase == Phase::Up && d.dx < -56.0 {
                 let in_detail = (s.view == View::Issues && s.selected_issue_id.is_some())
                     || (s.view == View::Documents && s.selected_doc_id.is_some())
-                    || (s.view == View::Prs && s.selected_pr_id.is_some());
+                    || (s.view == View::Prs && s.selected_pr_id.is_some())
+                    || s.view == View::Cycles;
                 if !in_detail && s.step_view(1) {
                     tx.haptic(Haptic::Selection);
                 }
@@ -74,8 +76,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(body),
     );
 
-    if s.status_message.as_deref() == Some("Link copied") {
-        page = page.child(toast_banner(&k));
+    if let Some(msg) = s.status_message.as_deref()
+        && matches!(msg, "Link copied" | "Image uploaded")
+    {
+        page = page.child(toast_banner(msg, &k));
     }
 
     if kb > 0.0 {
@@ -94,7 +98,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     root
 }
 
-fn toast_banner(k: &Kit) -> El {
+fn toast_banner(message: &str, k: &Kit) -> El {
     row()
         .key("ios-toast")
         .w_full()
@@ -103,14 +107,19 @@ fn toast_banner(k: &Kit) -> El {
         .center()
         .fill(k.c.layer_02)
         .border_sides([1.0, 0.0, 1.0, 0.0], k.c.border_weak)
-        .child(text("Link copied").font(k.ty.small_medium).color(k.c.text_base))
+        .child(
+            text(message.to_owned())
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        )
 }
 
 fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
     let heading_style = TextStyle::new(17.0, 600.0).lh(22.0);
     let is_detail = (s.view == View::Issues && s.selected_issue_id.is_some())
         || (s.view == View::Documents && s.selected_doc_id.is_some())
-        || (s.view == View::Prs && s.selected_pr_id.is_some());
+        || (s.view == View::Prs && s.selected_pr_id.is_some())
+        || s.view == View::Cycles;
 
     let title = match s.view {
         View::Issues => s
@@ -133,6 +142,7 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
             .map(|p| format!("#{}", p.github_number))
             .unwrap_or_else(|| "PRs".to_owned()),
         View::Settings => "Settings".to_owned(),
+        View::Cycles => "Cycles".to_owned(),
     };
 
     let mut bar = row()
@@ -167,6 +177,7 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
                     View::Issues => s.selected_issue_id = None,
                     View::Documents => s.selected_doc_id = None,
                     View::Prs => s.selected_pr_id = None,
+                    View::Cycles => s.set_view(View::Issues),
                     View::Inbox => {}
                     View::Settings => {}
                 })
@@ -232,6 +243,31 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
     }
 
     if s.view == View::Issues && s.selected_issue_id.is_none() {
+        let cycle_count = s.cycles_for_active_project().len();
+        let label = if cycle_count > 0 {
+            format!("Cycles {cycle_count}")
+        } else {
+            "Cycles".to_owned()
+        };
+        bar = bar.child(
+            el()
+                .key("nav-cycles")
+                .h(32.0)
+                .px(10.0)
+                .radius(999.0)
+                .center()
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_weak)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    tx.haptic(Haptic::Selection);
+                    s.set_view(View::Cycles);
+                })
+                .child(
+                    text(label)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                ),
+        );
         bar = bar.child(
             el().key("nav-new-issue")
                 .size(36.0, 36.0)
@@ -402,7 +438,15 @@ fn bottom_tab_bar(s: &AppState, k: &Kit, bottom: f32, left: f32, right: f32) -> 
         .pr(right + 8.0)
         .fill(k.c.bg_base)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-        .child(tab_item("tab-issues", "Issues", &ICON_ISSUES, s.view == View::Issues, View::Issues, k, false))
+        .child(tab_item(
+            "tab-issues",
+            "Issues",
+            &ICON_ISSUES,
+            s.view == View::Issues || s.view == View::Cycles,
+            View::Issues,
+            k,
+            false,
+        ))
         .child(tab_item(
             "tab-inbox",
             "Inbox",
@@ -1725,6 +1769,202 @@ fn quick_jump_modal(s: &AppState, k: &Kit, top: f32, bottom: f32) -> El {
         .child(sheet)
 }
 
+fn cycle_status_color(status: &str, k: &Kit) -> Color {
+    match status {
+        "active" => theme::status_color("done"),
+        "upcoming" => theme::status_color("in_review"),
+        "completed" | "done" => k.c.text_muted,
+        _ => k.c.text_faint,
+    }
+}
+
+fn cycle_progress_bar(done: usize, total: usize, k: &Kit) -> El {
+    let mut track = row().h(6.0).radius(3.0).fill(k.c.layer_02);
+    if total > 0 {
+        if done > 0 {
+            track = track.child(
+                el()
+                    .h(6.0)
+                    .grow(done as f32)
+                    .radius(3.0)
+                    .fill(theme::status_color("done")),
+            );
+        }
+        if done < total {
+            track = track.child(el().h(6.0).grow((total - done) as f32));
+        }
+    }
+    track
+}
+
+fn cycles_tab(s: &AppState, k: &Kit) -> El {
+    let cycles = s.cycles_for_active_project();
+    let mut list = col().key("ios-cycles-list").w_full().min_w(0.0).gap(10.0);
+    if cycles.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .py(24.0)
+                .items_center()
+                .gap(4.0)
+                .child(text("No cycles yet").font(k.ty.ui_medium).color(k.c.text_muted))
+                .child(
+                    text("Create a cycle below to group issues into a sprint.")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    }
+    for cycle in &cycles {
+        let cycle = *cycle;
+        let (done, total) = s.cycle_issue_counts(&cycle.id);
+        let badge_color = cycle_status_color(&cycle.status, k);
+        let show_rollover = !matches!(cycle.status.as_str(), "completed" | "done");
+        let mut card = col()
+            .key(format!("cycle-{}", cycle.id))
+            .w_full()
+            .min_w(0.0)
+            .padding(14.0)
+            .gap(10.0)
+            .radius(12.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(cycle.name.clone())
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        el()
+                            .key(format!("cycle-status-{}", cycle.id))
+                            .px(8.0)
+                            .py(2.0)
+                            .radius(999.0)
+                            .fill(k.c.layer_02)
+                            .border(1.0, badge_color)
+                            .child(
+                                text(cycle_status_label(&cycle.status))
+                                    .font(k.ty.small)
+                                    .color(badge_color),
+                            ),
+                    ),
+            )
+            .child(
+                text(cycle_date_range(&cycle.starts_at, &cycle.ends_at))
+                    .font(k.ty.small.mono())
+                    .color(k.c.text_muted),
+            )
+            .child(
+                row()
+                    .key(format!("cycle-progress-{}", cycle.id))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(cycle_progress_bar(done, total, k).grow(1.0))
+                    .child(
+                        text(format!("{done}/{total} issues"))
+                            .font(k.ty.small.mono())
+                            .color(k.c.text_muted),
+                    ),
+            );
+        if show_rollover {
+            let rollover_id = cycle.id.clone();
+            card = card.child(
+                Button::new("Rollover")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                        s.rollover_cycle_by_id(rollover_id.clone());
+                    })
+                    .build(k)
+                    .key(format!("cycle-rollover-{}", cycle.id)),
+            );
+        }
+        list = list.child(card);
+    }
+
+    let form = col()
+        .key("cycle-new-form")
+        .w_full()
+        .min_w(0.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .child(text("New Cycle").font(k.ty.ui_medium).color(k.c.text_base))
+        .child(
+            TextInput::new(&s.new_cycle_name)
+                .placeholder("Cycle name (e.g. Sprint 26)")
+                .width(None)
+                .on_edit(|s: &mut AppState| &mut s.new_cycle_name)
+                .build(k)
+                .w_full()
+                .key("cycle-new-name"),
+        )
+        .child(
+            TextInput::new(&s.new_cycle_start)
+                .placeholder("Starts (2026-12-22T09:00:00Z)")
+                .width(None)
+                .on_edit(|s: &mut AppState| &mut s.new_cycle_start)
+                .build(k)
+                .w_full()
+                .key("cycle-new-start"),
+        )
+        .child(
+            TextInput::new(&s.new_cycle_end)
+                .placeholder("Ends (2027-01-05T09:00:00Z)")
+                .width(None)
+                .on_edit(|s: &mut AppState| &mut s.new_cycle_end)
+                .on_submit(|s: &mut AppState, _| s.create_cycle_from_form())
+                .build(k)
+                .w_full()
+                .key("cycle-new-end"),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .child(
+                    Button::new("Create Cycle")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.create_cycle_from_form())
+                        .build(k)
+                        .key("cycle-new-create"),
+                ),
+        );
+
+    col()
+        .key("ios-cycles-scroll")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .min_w(0.0)
+        .shrink()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .padding(14.0)
+                .gap(12.0)
+                .child(list)
+                .child(form),
+        )
+}
+
 fn settings_tab(s: &AppState, k: &Kit) -> El {
     let mut card = col()
         .w_full()
@@ -1779,6 +2019,82 @@ fn settings_tab(s: &AppState, k: &Kit) -> El {
         card = card.child(text(msg.clone()).font(k.ty.small).color(k.c.text_faint));
     }
 
+    let mut content = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .child(card);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut outbox_card = col()
+            .key("ios-outbox-card")
+            .w_full()
+            .min_w(0.0)
+            .padding(16.0)
+            .gap(10.0)
+            .radius(12.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(
+                text("Offline Outbox")
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+            );
+        let items = s.outbox_items();
+        if items.is_empty() {
+            outbox_card = outbox_card
+                .child(text("All synced — 0 queued").font(k.ty.small).color(k.c.text_muted));
+        } else {
+            outbox_card = outbox_card.child(
+                text(format!("{} queued change(s)", items.len()))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            );
+            for (idx, item) in items.iter().enumerate() {
+                outbox_card = outbox_card.child(
+                    row()
+                        .key(format!("ios-outbox-item-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .py(4.0)
+                        .px(8.0)
+                        .radius(6.0)
+                        .fill(k.c.layer_02)
+                        .child(
+                            text(item.summary())
+                                .font(k.ty.small.mono())
+                                .color(k.c.text_muted),
+                        ),
+                );
+            }
+        }
+        outbox_card = outbox_card.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    Button::new("Retry Sync Now")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.retry_outbox_now())
+                        .build(k)
+                        .key("ios-outbox-retry"),
+                )
+                .child(
+                    Button::new("Clear Queue")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.clear_outbox())
+                        .build(k)
+                        .key("ios-outbox-clear"),
+                ),
+        );
+        content = content.child(outbox_card);
+    }
+
     col()
         .key("ios-settings-scroll")
         .w_full()
@@ -1787,7 +2103,7 @@ fn settings_tab(s: &AppState, k: &Kit) -> El {
         .min_w(0.0)
         .shrink()
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(col().w_full().min_w(0.0).padding(16.0).child(card))
+        .child(content)
 }
 
 fn new_issue_sheet(s: &AppState, k: &Kit, top: f32, bottom: f32) -> El {

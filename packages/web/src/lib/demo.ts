@@ -771,6 +771,10 @@ const handleDemoGet = (pathname: string, params: URLSearchParams): Response | nu
 
   if (pathname === "/api/tokens") return jsonResponse(demoState.tokens);
 
+  if (pathname === "/api/push/config") {
+    return jsonResponse({ enabled: false, publicKey: null });
+  }
+
   if (pathname === "/api/github/app") {
     const payload: GitHubAppInfoResponse = {
       configured: false,
