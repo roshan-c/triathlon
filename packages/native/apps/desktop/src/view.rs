@@ -12,7 +12,10 @@ use rune_kit::{
 use triathlon_core::models::{
     Document, Issue, PRIORITIES, PullRequest, STATUSES, priority_label, status_label,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(target_os = "ios", target_os = "macos"))
+))]
 use triathlon_core::models::format_bytes;
 use triathlon_core::state::{AppState, DocMode, View};
 #[cfg(target_arch = "wasm32")]
@@ -375,7 +378,11 @@ fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
                         .key("tb-doc-scripts"),
                 )
                 .child(
-                    Button::new("Open")
+                    Button::new(if cfg!(any(target_os = "ios", target_os = "macos")) {
+                        "Browser"
+                    } else {
+                        "Open"
+                    })
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .icon(&ICON_EXTERNAL)
@@ -989,7 +996,46 @@ fn document_detail_pane(s: &AppState, doc: &Document, k: &Kit) -> El {
                 .fill(k.c.bg_base)
                 .child(text(format!("Rendering {} preview…", doc.format.to_uppercase())).font(k.ty.small).color(k.c.text_faint));
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {
+            let mut root = col()
+                .key(format!("doc-webview-{}", doc.id))
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .shrink();
+            if s.doc_html_loading {
+                root = root.child(
+                    row()
+                        .key("doc-html-loading")
+                        .w_full()
+                        .px(16.0)
+                        .py(6.0)
+                        .fill(k.c.layer_01)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+                        .child(
+                            text("Loading preview…")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                        ),
+                );
+            }
+            return root.child(
+                el().key(format!("doc-wv-{}", doc.id))
+                    .native_view(&s.doc_webview)
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .min_w(0.0)
+                    .shrink(),
+            );
+        }
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(any(target_os = "ios", target_os = "macos"))
+        ))]
         {
             let doc_id = doc.id.clone();
             let size = format_bytes(doc.byte_size);

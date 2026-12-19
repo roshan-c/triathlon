@@ -1,5 +1,6 @@
 import type {
   ApiTokenInfo,
+  Attachment,
   AuthMeResponse,
   CreateCycleInput,
   CreateDocumentInput,
@@ -31,6 +32,7 @@ import type {
   UpdateIssueInput,
   UpdateProjectInput,
 } from "@triathlon/protocol";
+import { demoFetch, isDemoMode } from "./demo";
 
 export type MergeMethod = MergePrInput["method"];
 
@@ -166,7 +168,7 @@ async function readErrorMessage(response: Response): Promise<string> {
 }
 
 async function send(path: string, init?: RequestInit): Promise<Response> {
-  const response = await fetch(path, init);
+  const response = isDemoMode() ? await demoFetch(path, init) : await fetch(path, init);
 
   if (!response.ok) {
     const message = await readErrorMessage(response);
@@ -507,6 +509,18 @@ export async function uploadDocument(input: UploadDocumentInput): Promise<Docume
   });
 
   return unwrapDocument(payload);
+}
+
+export function uploadAttachment(file: File): Promise<Attachment> {
+  const formData = new FormData();
+
+  formData.append("file", file);
+
+  return requestJson<Attachment>("/api/attachments", {
+    method: "POST",
+    headers: { accept: "application/json" },
+    body: formData,
+  });
 }
 
 export async function getDocumentContent(documentId: string): Promise<string> {

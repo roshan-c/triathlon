@@ -8,6 +8,7 @@ import type {
   IssueStatus,
   Project,
 } from "@triathlon/protocol";
+import { useImagePasteDrop } from "../lib/attachments";
 import { createIssue, getState } from "../lib/store";
 import {
   ISSUE_PRIORITY_ORDER,
@@ -42,6 +43,7 @@ export function NewIssueModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const imagePasteDrop = useImagePasteDrop(bodyMd, setBodyMd, setError);
 
   useEffect(() => {
     titleInputRef.current?.focus();
@@ -174,6 +176,9 @@ export function NewIssueModal({
               id="new-issue-body"
               value={bodyMd}
               onChange={(event) => setBodyMd(event.target.value)}
+              onPaste={imagePasteDrop.onPaste}
+              onDragOver={imagePasteDrop.onDragOver}
+              onDrop={imagePasteDrop.onDrop}
               placeholder="Add context, acceptance criteria, or links…"
               rows={5}
               className="field"

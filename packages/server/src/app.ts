@@ -125,6 +125,24 @@ const decodeIssueStatus = (value: string): IssueStatus => {
 
 const MAX_DOCUMENT_UPLOAD_BYTES = 50 * 1024 * 1024;
 
+const MAX_IMAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+const IMAGE_ATTACHMENT_EXTENSIONS = new Map<string, string>([
+  ["image/png", "png"],
+  ["image/jpeg", "jpg"],
+  ["image/webp", "webp"],
+  ["image/gif", "gif"],
+  ["image/avif", "avif"],
+]);
+
+const ATTACHMENT_ID_PATTERN = /^[a-zA-Z0-9._-]+$/u;
+
+const normalizeImageContentType = (value: string): string => {
+  const [base] = value.toLowerCase().split(";");
+
+  return base?.trim() ?? "";
+};
+
 const contentTypeForFormat = (format: DocumentFormat): string => {
   if (format === "html") return "text/html; charset=utf-8";
 
@@ -974,6 +992,100 @@ export const createApp = () => {
     await broadcastMutation(c.env, result, "document", input.documentId, "unlinked");
 
     return c.json({ ok: true });
+  });
+
+  app.post("/api/attachments", async (c) => {
+    const formData = await c.req.formData();
+    const fileEntry = formData.get("file");
+
+    if (!(fileEntry instanceof File)) {
+      throw new ValidationError({ message: "An image upload is required", field: "file" });
+    }
+
+    if (fileEntry.size === 0) {
+      throw new ValidationError({ message: "Image file is empty", field: "file" });
+    }
+
+    if (fileEntry.size > MAX_IMAGE_ATTACHMENT_BYTES) {
+      throw new ValidationError({
+        message: "Image exceeds the 10 MB upload limit",
+        field: "file",
+      });
+    }
+
+    const contentType = normalizeImageContentType(fileEntry.type);
+    const extension = IMAGE_ATTACHMENT_EXTENSIONS.get(contentType);
+
+    if (extension === undefined) {
+      throw new ValidationError({
+        message: "Only PNG, JPEG, WebP, GIF, and AVIF images are supported",
+        field: "file",
+      });
+    }
+
+    if (c.env.DOCS_BUCKET === undefined) {
+      return c.json(
+        {
+          error: "R2 attachment storage (DOCS_BUCKET) is not configured",
+          code: "STORAGE_UNAVAILABLE",
+        },
+        503,
+      );
+    }
+
+    const bytes = new Uint8Array(await fileEntry.arrayBuffer());
+    const id = `${crypto.randomUUID()}.${extension}`;
+    const blobKey = `attachments/${id}`;
+
+    await c.env.DOCS_BUCKET.put(blobKey, bytes, {
+      httpMetadata: { contentType },
+      customMetadata: { filename: fileEntry.name },
+    });
+
+    return c.json(
+      {
+        id,
+        url: `/api/attachments/${id}`,
+        filename: fileEntry.name,
+        contentType,
+        byteSize: bytes.byteLength,
+      },
+      201,
+    );
+  });
+
+  app.get("/api/attachments/:id", async (c) => {
+    const id = c.req.param("id");
+
+    if (!ATTACHMENT_ID_PATTERN.test(id)) {
+      throw new ValidationError({ message: "Invalid attachment id", field: "id" });
+    }
+
+    if (c.env.DOCS_BUCKET === undefined) {
+      return c.json(
+        {
+          error: "R2 attachment storage (DOCS_BUCKET) is not configured",
+          code: "STORAGE_UNAVAILABLE",
+        },
+        503,
+      );
+    }
+
+    const object = await c.env.DOCS_BUCKET.get(`attachments/${id}`);
+
+    if (object === null) {
+      return c.json({ error: "Attachment not found", code: "NOT_FOUND" }, 404);
+    }
+
+    const contentType = object.httpMetadata?.contentType ?? "application/octet-stream";
+    const headers = new Headers();
+
+    headers.set("Content-Type", contentType);
+    headers.set("Content-Length", String(object.size));
+    headers.set("Cache-Control", "private, max-age=86400");
+    headers.set("X-Content-Type-Options", "nosniff");
+
+    return new Response(object.body, { status: 200, headers });
   });
 
   app.post("/api/documents/upload", async (c) => {

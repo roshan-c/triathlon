@@ -12,6 +12,7 @@ import {
   Sun,
 } from "lucide-react";
 import type { ReactNode } from "react";
+import { isDemoMode } from "../lib/demo";
 import type { View } from "../lib/store";
 import { signOut, useAppState } from "../lib/store";
 import type { ThemeMode } from "../lib/theme";
@@ -73,6 +74,7 @@ export function Sidebar({
   onToggleTheme,
 }: SidebarProps) {
   const state = useAppState();
+  const demo = isDemoMode();
   let openPrCount = 0;
   let unreadInboxCount = 0;
 
@@ -95,7 +97,7 @@ export function Sidebar({
     disconnected: { label: "Offline", dot: "bg-danger" },
   };
 
-  const connectionLabel = connectionMeta[state.connection].label;
+  const connectionLabel = demo ? "Demo data" : connectionMeta[state.connection].label;
   const connectionDot = connectionMeta[state.connection].dot;
 
   const themeLabel = theme === "dark" ? "Switch to light theme" : "Switch to dark theme";
@@ -267,15 +269,17 @@ export function Sidebar({
           >
             {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
           </button>
-          <button
-            type="button"
-            onClick={() => void signOut()}
-            className="btn btn-ghost btn-icon h-7 w-7"
-            aria-label="Sign out"
-            title="Sign out"
-          >
-            <LogOut size={14} />
-          </button>
+          {!demo && (
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="btn btn-ghost btn-icon h-7 w-7"
+              aria-label="Sign out"
+              title="Sign out"
+            >
+              <LogOut size={14} />
+            </button>
+          )}
         </div>
       </div>
     </aside>

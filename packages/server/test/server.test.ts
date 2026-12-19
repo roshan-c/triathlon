@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Effect, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 
-import { NotFoundError } from "@triathlon/protocol";
+import { Attachment, NotFoundError } from "@triathlon/protocol";
 
 import type {
   ApiTokenInfo,
@@ -23,6 +23,7 @@ import type {
   TriPushResponse,
 } from "@triathlon/protocol";
 
+import { createApp } from "../src/app.ts";
 import {
   hashToken,
   parseCookieHeader,
@@ -37,6 +38,7 @@ import {
   verifyWebhookSignature,
 } from "../src/github.ts";
 import { handleMcpRequest } from "../src/mcp.ts";
+import type { Env } from "../src/env.ts";
 import type { DocumentWithLinks, MutationResult, TriRepoService } from "../src/repo.ts";
 import { triRepoForDb } from "../src/repo.ts";
 
@@ -928,5 +930,158 @@ describe("GitHub webhook inbox notifications", () => {
     expect(commentItem).toBeDefined();
     expect(ciItem?.title).toContain("CI failed");
     expect(issue.value.projectId).toBe(project.value.id);
+  });
+});
+
+interface StoredR2Object {
+  readonly bytes: Uint8Array;
+  readonly contentType: string | undefined;
+}
+
+const r2Objects = new Map<string, StoredR2Object>();
+
+class MemoryR2Bucket {
+  async put(
+    key: string,
+    value: Uint8Array,
+    options?: { readonly httpMetadata?: { readonly contentType?: string } },
+  ): Promise<R2Object | null> {
+    r2Objects.set(key, {
+      bytes: new Uint8Array(value),
+      contentType: options?.httpMetadata?.contentType,
+    });
+
+    return null;
+  }
+
+  async get(key: string): Promise<R2ObjectBody | null> {
+    const entry = r2Objects.get(key);
+
+    if (entry === undefined) return null;
+
+    // SAFETY: GET /api/attachments/:id only reads object.body, object.size, and object.httpMetadata.
+    return {
+      key,
+      size: entry.bytes.byteLength,
+      httpMetadata: { contentType: entry.contentType },
+      body: new Response(entry.bytes).body,
+    } as R2ObjectBody;
+  }
+
+  async delete(keys: string | string[]): Promise<void> {
+    const list = Array.isArray(keys) ? keys : [keys];
+
+    for (const key of list) r2Objects.delete(key);
+  }
+}
+
+// SAFETY: Attachment routes only access DOCS_BUCKET and auth bypass fields.
+const attachmentEnv: Env = {
+  DB: {} as D1Database,
+  DOCS_BUCKET: new MemoryR2Bucket() as R2Bucket,
+  SYNC_HUB: {} as DurableObjectNamespace,
+  ENVIRONMENT: "development",
+  DEV_BYPASS_AUTH: "true",
+};
+
+describe("R2 image attachments", () => {
+  it("rejects non-image uploads and empty files with 400", async () => {
+    const app = createApp();
+    const textForm = new FormData();
+
+    textForm.append("file", new File(["hello"], "notes.txt", { type: "text/plain" }));
+
+    const textResponse = await app.request(
+      "https://triathlon.test/api/attachments",
+      { method: "POST", body: textForm },
+      attachmentEnv,
+    );
+
+    expect(textResponse.status).toBe(400);
+
+    const emptyForm = new FormData();
+
+    emptyForm.append("file", new File([], "empty.png", { type: "image/png" }));
+
+    const emptyResponse = await app.request(
+      "https://triathlon.test/api/attachments",
+      { method: "POST", body: emptyForm },
+      attachmentEnv,
+    );
+
+    expect(emptyResponse.status).toBe(400);
+  });
+
+  it("stores PNG uploads in R2 and streams them back with private caching", async () => {
+    r2Objects.clear();
+    const app = createApp();
+
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+
+    const form = new FormData();
+
+    form.append("file", new File([pngBytes], "diagram.png", { type: "image/png" }));
+
+    const uploadResponse = await app.request(
+      "https://triathlon.test/api/attachments",
+      { method: "POST", body: form },
+      attachmentEnv,
+    );
+
+    expect(uploadResponse.status).toBe(201);
+
+    const uploaded = Schema.decodeUnknownSync(Attachment)(await uploadResponse.json());
+
+    expect(uploaded.id).toMatch(/^[0-9a-f-]+\.png$/iu);
+    expect(uploaded.url).toBe(`/api/attachments/${uploaded.id}`);
+    expect(uploaded.filename).toBe("diagram.png");
+    expect(uploaded.contentType).toBe("image/png");
+    expect(uploaded.byteSize).toBe(pngBytes.byteLength);
+    expect(r2Objects.has(`attachments/${uploaded.id}`)).toBe(true);
+
+    const getResponse = await app.request(
+      `https://triathlon.test${uploaded.url}`,
+      undefined,
+      attachmentEnv,
+    );
+
+    expect(getResponse.status).toBe(200);
+    expect(getResponse.headers.get("content-type")).toBe("image/png");
+    expect(getResponse.headers.get("content-length")).toBe(String(pngBytes.byteLength));
+    expect(getResponse.headers.get("cache-control")).toBe("private, max-age=86400");
+
+    const downloaded = new Uint8Array(await getResponse.arrayBuffer());
+
+    expect([...downloaded]).toEqual([...pngBytes]);
+
+    const missingResponse = await app.request(
+      "https://triathlon.test/api/attachments/00000000-0000-0000-0000-000000000000.png",
+      undefined,
+      attachmentEnv,
+    );
+
+    expect(missingResponse.status).toBe(404);
+  });
+
+  it("requires authentication for attachment retrieval", async () => {
+    const app = createApp();
+
+    // SAFETY: The auth test only needs an environment without dev auth bypass.
+    const protectedEnv: Env = {
+      ...attachmentEnv,
+      ENVIRONMENT: "production",
+      DEV_BYPASS_AUTH: "false",
+      GITHUB_OAUTH_CLIENT_SECRET: "configured-secret",
+    };
+
+    const response = await app.request(
+      "https://triathlon.test/api/attachments/00000000-0000-0000-0000-000000000000.png",
+      undefined,
+      protectedEnv,
+    );
+
+    expect(response.status).toBe(401);
   });
 });

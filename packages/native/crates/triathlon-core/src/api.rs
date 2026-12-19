@@ -278,6 +278,10 @@ impl ApiClient {
         serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))
     }
 
+    pub fn get_document_content(&self, id: &str) -> Result<String, String> {
+        self.get_text(&format!("/api/documents/{id}/content"))
+    }
+
     pub fn get_pr(&self, id: &str) -> Result<PrDetailResponse, String> {
         self.get_json(&format!("/api/prs/{id}"))
     }

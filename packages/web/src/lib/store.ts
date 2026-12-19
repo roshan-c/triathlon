@@ -23,6 +23,7 @@ import type {
 } from "@triathlon/protocol";
 import * as api from "./api";
 import type { MergeMethod, RolloverCycleResult } from "./api";
+import { demoSyncSnapshot, isDemoMode } from "./demo";
 
 export type View = "issues" | "inbox" | "cycles" | "prs" | "documents" | "settings";
 
@@ -265,6 +266,30 @@ export function disconnectRealtime(): void {
 }
 
 async function runInit(): Promise<void> {
+  if (isDemoMode()) {
+    const snapshot = demoSyncSnapshot();
+
+    update((previous) => ({
+      ...previous,
+      authStatus: "authenticated",
+      userLogin: "demo",
+      connection: "connected",
+      seq: snapshot.seq,
+      projects: [...snapshot.projects],
+      issues: [...snapshot.issues],
+      documents: [...snapshot.documents],
+      documentLinks: [...snapshot.documentLinks],
+      pullRequests: [...snapshot.pullRequests],
+      cycles: [...snapshot.cycles],
+      relations: [...snapshot.relations],
+      inbox: [...snapshot.inbox],
+      lastSyncedAt: Date.now(),
+      error: null,
+    }));
+
+    return;
+  }
+
   try {
     const me = await api.getAuthMe();
 
@@ -314,6 +339,8 @@ export function init(): Promise<void> {
 }
 
 export async function signOut(): Promise<void> {
+  if (isDemoMode()) return;
+
   disconnectRealtime();
   syncInFlight = false;
   syncQueued = false;

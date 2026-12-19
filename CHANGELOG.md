@@ -1,5 +1,16 @@
 # Changelog
 
+## v4.1.0 — Cycles, Inbox, Demo & Attachments
+
+- **Cycles & Rollover (`packages/server`, `packages/web`):** Plan sprints with active/upcoming/completed cycles, progress bars, and one-click rollover of unfinished issues into the next cycle.
+- **Sub-Issues & Relations:** Parent/child issue hierarchy with sub-issue progress plus `blocks`, `blocked_by`, and `relates_to` issue relations.
+- **Unified Inbox:** Aggregated notifications for pull request reviews, CI failures, comments, and issue activity with mark-read and dismiss actions.
+- **D1 FTS5 Workspace Search:** Full-text search across issues, comments, documents, and pull requests, wired into the `⌘K` Command Palette.
+- **R2 Image Attachments:** `POST /api/attachments` uploads PNG, JPEG, WebP, GIF, and AVIF images (max 10 MB) to Cloudflare R2, and `GET /api/attachments/:id` streams them back with private caching. Paste or drop images into any Markdown editor to insert Markdown links automatically, with clean inline rendering.
+- **Interactive `/demo` Mode:** Open `/demo` (or `?demo=1`) for a zero-network, read-only workspace seeded with projects, issues, sub-issues, relations, cycles, inbox items, documents, and a sample PR diff viewer.
+- **Offline Write Queue:** Local mutations queue while disconnected and replay cleanly when connectivity returns.
+- **Native iOS Gestures + Polish:** Swipe actions, edge swipe-back navigation, haptics, and viewport/table polish on the native iOS client.
+
 ## v4.0.0 — Public Release
 
 - **Cloudflare Workers Server (`packages/server`):** Hono + Effect Worker backed by D1, R2 (`DOCS_BUCKET`), and Hibernating Durable Object (`SyncHub`) for live WebSocket deltas.

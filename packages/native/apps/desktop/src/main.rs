@@ -120,6 +120,13 @@ fn main() {
                 let _ = tx.open_url(&url);
                 changed = true;
             }
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            if let Some(html) = s.take_pending_webview_html() {
+                if !triathlon_core::apple_webview::load_html_into_native_view(&s.doc_webview, &html) {
+                    s.mark_doc_webview_dirty();
+                }
+                changed = true;
+            }
             changed
         }),
         on_key: Some(on_key),

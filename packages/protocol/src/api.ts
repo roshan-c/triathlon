@@ -320,3 +320,17 @@ export const GitHubSyncBackfillResponse = Schema.Struct({
 });
 
 export type GitHubSyncBackfillResponse = Schema.Schema.Type<typeof GitHubSyncBackfillResponse>;
+
+export const Attachment = Schema.Struct({
+  id: Schema.String,
+  url: Schema.String,
+  filename: Schema.String,
+  contentType: Schema.String,
+  byteSize: Schema.Number,
+});
+
+export type Attachment = Schema.Schema.Type<typeof Attachment>;
+
+export const AttachmentUploadResponse = Attachment;
+
+export type AttachmentUploadResponse = Schema.Schema.Type<typeof AttachmentUploadResponse>;

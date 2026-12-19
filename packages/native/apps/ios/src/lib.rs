@@ -14,6 +14,13 @@ pub fn app() -> App<AppState> {
                 let _ = tx.open_url(&url);
                 changed = true;
             }
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            if let Some(html) = s.take_pending_webview_html() {
+                if !triathlon_core::apple_webview::load_html_into_native_view(&s.doc_webview, &html) {
+                    s.mark_doc_webview_dirty();
+                }
+                changed = true;
+            }
             changed
         }),
         scenes: &[("demo", |s: &mut AppState| s.apply_demo_scene())],

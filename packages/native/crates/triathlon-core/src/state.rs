@@ -103,6 +103,7 @@ pub enum ApiEvent {
     DocumentUpdated(Result<Document, String>),
     DocumentDeleted(String, Result<(), String>),
     DocumentUploaded(Result<Document, String>),
+    DocumentContentLoaded(String, Result<String, String>),
     PrDetailLoaded(String, Result<PrDetailResponse, String>),
     PrReviewed(String, String, Result<(), String>),
     PrMerged(String, Result<(), String>),
@@ -189,6 +190,12 @@ pub struct AppState {
     pub doc_body_edit: TextEdit,
     pub doc_allow_scripts: bool,
     pub uploading_doc: bool,
+    pub doc_raw_html: Option<String>,
+    pub doc_html_loading: bool,
+    pub doc_html_loaded_id: Option<String>,
+    pub doc_webview_dirty: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub doc_webview: rune::NativeView,
 
     // Pull Requests view state
     pub selected_pr_id: Option<String>,
@@ -299,6 +306,12 @@ impl AppState {
             doc_body_edit: TextEdit::new(""),
             doc_allow_scripts: false,
             uploading_doc: false,
+            doc_raw_html: None,
+            doc_html_loading: false,
+            doc_html_loaded_id: None,
+            doc_webview_dirty: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            doc_webview: rune::NativeView::new(),
             selected_pr_id: None,
             pr_detail: None,
             pr_diff: DiffState::new(Vec::new()),
@@ -829,7 +842,40 @@ impl AppState {
 
     pub fn toggle_doc_scripts(&mut self) {
         self.doc_allow_scripts = !self.doc_allow_scripts;
+        self.doc_webview_dirty = true;
         self.sync_doc_overlay();
+    }
+
+    pub fn mark_doc_webview_dirty(&mut self) {
+        self.doc_webview_dirty = true;
+    }
+
+    /// Returns the rendered HTML that should be loaded into the native `WKWebView`, if the
+    /// selected HTML/MHTML document content is ready and a reload is pending.
+    pub fn take_pending_webview_html(&mut self) -> Option<String> {
+        if !self.doc_webview_dirty {
+            return None;
+        }
+        let doc_id = self.selected_doc_id.clone()?;
+        if self.doc_html_loading || self.doc_html_loaded_id.as_deref() != Some(doc_id.as_str()) {
+            return None;
+        }
+        let raw = self.doc_raw_html.clone()?;
+        let Some(doc) = self.documents.iter().find(|d| d.id == doc_id).cloned() else {
+            return None;
+        };
+        if !crate::mhtml::is_html_document_format(&doc.format) {
+            self.doc_webview_dirty = false;
+            return None;
+        }
+        self.doc_webview_dirty = false;
+        match crate::mhtml::render_document_html(&raw, &doc.format, self.doc_allow_scripts) {
+            Ok(html) => Some(html),
+            Err(err) => {
+                self.error = Some(err);
+                None
+            }
+        }
     }
 
     pub fn trigger_web_upload(&mut self) {
@@ -1312,6 +1358,25 @@ impl AppState {
             self.doc_title_edit = TextEdit::new(doc.title.clone());
             self.doc_body_edit = TextEdit::new(doc.body_md.clone());
         }
+        self.doc_raw_html = None;
+        self.doc_html_loading = false;
+        self.doc_html_loaded_id = None;
+        self.doc_webview_dirty = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let is_html = self.documents.iter().any(|doc| {
+                doc.id == id && crate::mhtml::is_html_document_format(&doc.format)
+            });
+            if is_html {
+                self.doc_html_loading = true;
+                let id_call = id.clone();
+                let id_event = id;
+                self.spawn(move |client| {
+                    let res = client.get_document_content(&id_call);
+                    ApiEvent::DocumentContentLoaded(id_event, res)
+                });
+            }
+        }
         self.sync_doc_overlay();
     }
 
@@ -1768,6 +1833,21 @@ impl AppState {
                 ApiEvent::DocumentUploaded(Err(err)) => {
                     self.uploading_doc = false;
                     self.error = Some(err);
+                }
+                ApiEvent::DocumentContentLoaded(id, Ok(raw)) => {
+                    if self.selected_doc_id.as_deref() == Some(id.as_str()) {
+                        self.doc_raw_html = Some(raw);
+                        self.doc_html_loading = false;
+                        self.doc_html_loaded_id = Some(id);
+                        self.doc_webview_dirty = true;
+                    }
+                }
+                ApiEvent::DocumentContentLoaded(id, Err(err)) => {
+                    if self.selected_doc_id.as_deref() == Some(id.as_str()) {
+                        self.doc_html_loading = false;
+                        self.doc_html_loaded_id = Some(id);
+                        self.error = Some(err);
+                    }
                 }
                 ApiEvent::PrDetailLoaded(id, Ok(detail)) => {
                     if self.selected_pr_id.as_deref() == Some(id.as_str()) {

@@ -9,6 +9,8 @@ A self-hosted, Linear-style issue tracker, document workspace, and GitHub PR rev
 - **Server-First Real-Time Sync:** One Cloudflare Worker owns all state in D1 + R2 and broadcasts live WebSocket deltas via a Hibernating Durable Object (`SyncHub`) so every open client window stays in sync instantly.
 - **Linear-Style Web UI (`packages/web`):** True-black UI, status-grouped issue list, `⌘K` command palette, keyboard triage (`j`/`k`, `s`, `p`, `c`), GitHub PR review with `@pierre/diffs` (inline line comments, CI checks, squash/merge/rebase), and Markdown + sandboxed HTML/MHTML Documents.
 - **R2-Backed HTML & MHTML Documents:** Drag-and-drop saved web pages (`.html`, `.mhtml`, `.md`) directly into Documents to archive them in Cloudflare R2 and read them offline in a CSP-hardened, sandboxed viewer.
+- **R2 Image Attachments:** Paste or drop PNG, JPEG, WebP, GIF, and AVIF images (up to 10 MB) into any Markdown editor to store them in R2 via `POST /api/attachments` and insert `![filename](/api/attachments/<id>)` at the cursor; authenticated clients stream them from `GET /api/attachments/:id` with private caching.
+- **Interactive `/demo` Mode:** Open `/demo` (or append `?demo=1`) for a read-only, zero-network demo workspace seeded with projects, cycles, sub-issues, relations, inbox items, documents, and a sample PR diff viewer — plus full `⌘K` command palette search.
 - **Two-Way GitHub App Integration:** Webhooks keep PRs, CI checks, reviews, and synced GitHub Issues up to date without polling, plus 1-click repository linking and backfill from Settings.
 - **Native Clients (`packages/native`):** Unified Rust workspace built with [`anomalyco/rune`](https://github.com/anomalyco/rune) targeting **macOS**, **Windows**, **iOS**, and **WebAssembly** (`/rune/`).
 - **Local `.tri/` Mirror, Metrics & MCP (`packages/cli`):**
@@ -63,6 +65,8 @@ pnpm dev:web
 ```
 
 In local dev without `GITHUB_OAUTH_CLIENT_SECRET` set, authentication is bypassed automatically so you can test immediately at `http://localhost:5173/`.
+
+To preview the full read-only UI without a backend, open `http://localhost:5173/demo` (or add `?demo=1` to any web URL).
 
 To test real GitHub OAuth & webhooks locally, copy `packages/server/.dev.vars.example` to `packages/server/.dev.vars` and fill in your GitHub App credentials.
 

@@ -22,6 +22,7 @@ import type {
   PullRequest,
 } from "@triathlon/protocol";
 import * as api from "../lib/api";
+import { useImagePasteDrop } from "../lib/attachments";
 import { formatDateTime, formatRelativeTime, initials } from "../lib/format";
 import {
   addIssueComment,
@@ -97,6 +98,7 @@ export function IssueDetail({
   const [titleDraft, setTitleDraft] = useState(storeIssue?.title ?? "");
   const [bodyEditing, setBodyEditing] = useState(false);
   const [bodyDraft, setBodyDraft] = useState(storeIssue?.bodyMd ?? "");
+  const [bodyAttachmentError, setBodyAttachmentError] = useState<string | null>(null);
   const [labelDraft, setLabelDraft] = useState("");
   const [commentBody, setCommentBody] = useState("");
   const [commentSubmitting, setCommentSubmitting] = useState(false);
@@ -105,6 +107,8 @@ export function IssueDetail({
   const [subIssueTitle, setSubIssueTitle] = useState("");
   const [relationTargetId, setRelationTargetId] = useState("");
   const [relationDirection, setRelationDirection] = useState<RelationDirection>("relates_to");
+  const bodyImagePasteDrop = useImagePasteDrop(bodyDraft, setBodyDraft, setBodyAttachmentError);
+  const commentImagePasteDrop = useImagePasteDrop(commentBody, setCommentBody, setCommentError);
 
   const issue = storeIssue ?? detail?.issue ?? null;
 
@@ -634,13 +638,21 @@ export function IssueDetail({
             </div>
 
             {bodyEditing ? (
-              <textarea
-                value={bodyDraft}
-                onChange={(event) => setBodyDraft(event.target.value)}
-                rows={10}
-                placeholder="Write in Markdown…"
-                className="field font-mono text-[12px]"
-              />
+              <div className="flex flex-col gap-1.5">
+                <textarea
+                  value={bodyDraft}
+                  onChange={(event) => setBodyDraft(event.target.value)}
+                  onPaste={bodyImagePasteDrop.onPaste}
+                  onDragOver={bodyImagePasteDrop.onDragOver}
+                  onDrop={bodyImagePasteDrop.onDrop}
+                  rows={10}
+                  placeholder="Write in Markdown…"
+                  className="field font-mono text-[12px]"
+                />
+                {bodyAttachmentError !== null && (
+                  <p className="text-[11px] text-danger">{bodyAttachmentError}</p>
+                )}
+              </div>
             ) : issue.bodyMd.trim().length > 0 ? (
               <div className="rounded-lg border border-line bg-panel px-3.5 py-3">
                 <Markdown>{issue.bodyMd}</Markdown>
@@ -951,6 +963,9 @@ export function IssueDetail({
               <textarea
                 value={commentBody}
                 onChange={(event) => setCommentBody(event.target.value)}
+                onPaste={commentImagePasteDrop.onPaste}
+                onDragOver={commentImagePasteDrop.onDragOver}
+                onDrop={commentImagePasteDrop.onDrop}
                 rows={3}
                 placeholder="Write a comment in Markdown…"
                 className="field"

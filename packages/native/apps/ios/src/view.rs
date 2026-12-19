@@ -10,9 +10,11 @@ use rune_kit::{
     SwipeActionTone, SwipeRow, TextArea, TextInput,
 };
 use triathlon_core::models::{
-    Document, InboxItem, Issue, IssueRelation, PRIORITIES, PullRequest, STATUSES, format_bytes,
+    Document, InboxItem, Issue, IssueRelation, PRIORITIES, PullRequest, STATUSES,
     priority_label, status_label,
 };
+#[cfg(not(any(target_os = "ios", target_os = "macos")))]
+use triathlon_core::models::format_bytes;
 use triathlon_core::state::{AppState, DocMode, View};
 use triathlon_core::theme::{
     self, ICON_BACK, ICON_CHECK, ICON_DOCS, ICON_EXTERNAL, ICON_GLOBE, ICON_INBOX, ICON_ISSUES,
@@ -292,6 +294,27 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
     {
         let url = share_url(s, &format!("?doc={}", doc.id));
         bar = bar.child(share_button(url, k));
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    if s.view == View::Documents
+        && let Some(doc) = s
+            .selected_doc_id
+            .as_ref()
+            .and_then(|id| s.documents.iter().find(|d| &d.id == id))
+        && doc.format != "markdown"
+    {
+        let doc_id = doc.id.clone();
+        bar = bar.child(
+            el().key("nav-doc-browser")
+                .size(36.0, 36.0)
+                .radius(8.0)
+                .center()
+                .on_press(move |s: &mut AppState| {
+                    s.queue_open_path(&format!("/?doc={doc_id}"));
+                })
+                .child(icon(&ICON_EXTERNAL, 16.0).color(k.c.text_muted)),
+        );
     }
 
     if s.view == View::Documents
@@ -1066,31 +1089,69 @@ fn document_detail_view(s: &AppState, doc: &Document, k: &Kit) -> El {
     let title_style = TextStyle::new(18.0, 600.0).lh(24.0);
 
     if doc.format != "markdown" {
-        let doc_id = doc.id.clone();
-        let size = format_bytes(doc.byte_size);
-        let meta = if size.is_empty() {
-            format!("/{} · {}", doc.slug, doc.format.to_uppercase())
-        } else {
-            format!("/{} · {} · {}", doc.slug, doc.format.to_uppercase(), size)
-        };
-        return col()
-            .w_full()
-            .h_full()
-            .center()
-            .gap(12.0)
-            .padding(24.0)
-            .child(icon(&ICON_GLOBE, 28.0).color(k.c.text_muted))
-            .child(text(doc.title.clone()).font(title_style).color(k.c.text_base).wrap())
-            .child(text(meta).font(k.ty.small.mono()).color(k.c.text_faint))
-            .child(
-                Button::new("Open in Safari")
-                    .variant(ButtonVariant::Contrast)
-                    .icon(&ICON_EXTERNAL)
-                    .on_press(move |s: &mut AppState| {
-                        s.queue_open_path(&format!("/?doc={doc_id}"));
-                    })
-                    .build(k),
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {
+            let mut root = col()
+                .key(format!("ios-doc-webview-{}", doc.id))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .shrink();
+            if s.doc_html_loading {
+                root = root.child(
+                    row()
+                        .key("ios-doc-html-loading")
+                        .w_full()
+                        .px(14.0)
+                        .py(6.0)
+                        .fill(k.c.layer_01)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+                        .child(
+                            text("Loading preview…")
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                        ),
+                );
+            }
+            return root.child(
+                el().key(format!("doc-wv-{}", doc.id))
+                    .native_view(&s.doc_webview)
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .min_w(0.0)
+                    .shrink(),
             );
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        {
+            let doc_id = doc.id.clone();
+            let size = format_bytes(doc.byte_size);
+            let meta = if size.is_empty() {
+                format!("/{} · {}", doc.slug, doc.format.to_uppercase())
+            } else {
+                format!("/{} · {} · {}", doc.slug, doc.format.to_uppercase(), size)
+            };
+            return col()
+                .w_full()
+                .h_full()
+                .center()
+                .gap(12.0)
+                .padding(24.0)
+                .child(icon(&ICON_GLOBE, 28.0).color(k.c.text_muted))
+                .child(text(doc.title.clone()).font(title_style).color(k.c.text_base).wrap())
+                .child(text(meta).font(k.ty.small.mono()).color(k.c.text_faint))
+                .child(
+                    Button::new("Open in Safari")
+                        .variant(ButtonVariant::Contrast)
+                        .icon(&ICON_EXTERNAL)
+                        .on_press(move |s: &mut AppState| {
+                            s.queue_open_path(&format!("/?doc={doc_id}"));
+                        })
+                        .build(k),
+                );
+        }
     }
 
     if s.doc_mode == DocMode::Edit {

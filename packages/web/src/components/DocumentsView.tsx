@@ -14,6 +14,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent } from "react";
 import type { Document, Issue } from "@triathlon/protocol";
+import { useImagePasteDrop } from "../lib/attachments";
 import { formatRelativeTime } from "../lib/format";
 import {
   createDocument,
@@ -210,6 +211,7 @@ function DocumentEditor({
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [issueToLink, setIssueToLink] = useState("");
   const titleRef = useRef(title);
   const bodyRef = useRef(bodyMd);
@@ -328,6 +330,8 @@ function DocumentEditor({
     if (deleted) onDeleted();
   }
 
+  const imagePasteDrop = useImagePasteDrop(bodyMd, handleBodyChange, setAttachmentError);
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 flex-col gap-2.5 border-b border-line px-4 py-3">
@@ -344,6 +348,9 @@ function DocumentEditor({
           >
             {saveStatusLabel(saving, dirty, saveError)}
           </span>
+          {attachmentError !== null && (
+            <span className="text-[10.5px] text-danger">{attachmentError}</span>
+          )}
           <button
             type="button"
             className="btn btn-secondary h-7 px-2 text-[11px]"
@@ -462,6 +469,9 @@ function DocumentEditor({
           <textarea
             value={bodyMd}
             onChange={(event) => handleBodyChange(event.target.value)}
+            onPaste={imagePasteDrop.onPaste}
+            onDragOver={imagePasteDrop.onDragOver}
+            onDrop={imagePasteDrop.onDrop}
             placeholder="Write Markdown…"
             className="min-h-[240px] flex-1 resize-none rounded-lg border border-line bg-input p-3 font-mono text-[12.5px] leading-relaxed text-fg outline-none focus:border-accent"
           />
@@ -474,6 +484,9 @@ function DocumentEditor({
             <textarea
               value={bodyMd}
               onChange={(event) => handleBodyChange(event.target.value)}
+              onPaste={imagePasteDrop.onPaste}
+              onDragOver={imagePasteDrop.onDragOver}
+              onDrop={imagePasteDrop.onDrop}
               placeholder="Write Markdown…"
               className="min-h-0 flex-1 resize-none rounded-lg border border-line bg-input p-3 font-mono text-[12.5px] leading-relaxed text-fg outline-none focus:border-accent"
             />
