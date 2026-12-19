@@ -3,8 +3,10 @@ import { Hono } from "hono";
 
 import {
   ConflictError,
+  CreateCycleInput,
   CreateDocumentInput,
   CreateIssueInput,
+  CreateIssueRelationInput,
   CreateProjectInput,
   CreateTokenInput,
   GitHubApiError,
@@ -13,10 +15,12 @@ import {
   MergePrInput,
   NotFoundError,
   PrState,
+  RolloverCycleInput,
   StorageError,
   SubmitPrReviewInput,
   TriPushRequest,
   UnauthorizedError,
+  UpdateCycleInput,
   UpdateDocumentInput,
   UpdateIssueInput,
   UpdateProjectInput,
@@ -85,6 +89,10 @@ type AppRequestSchema =
   | typeof CreateIssueInput
   | typeof UpdateIssueInput
   | typeof CommentBodyInput
+  | typeof CreateCycleInput
+  | typeof UpdateCycleInput
+  | typeof RolloverCycleInput
+  | typeof CreateIssueRelationInput
   | typeof CreateDocumentInput
   | typeof LinkDocumentIssueInput
   | typeof UpdateDocumentInput
@@ -677,14 +685,36 @@ export const createApp = () => {
 
   app.get("/api/issues", async (c) => {
     const statusRaw = c.req.query("status");
+    const parentRaw = c.req.query("parentId");
+    const cycleRaw = c.req.query("cycleId");
 
     const status =
       statusRaw === undefined || statusRaw.length === 0 ? undefined : decodeIssueStatus(statusRaw);
 
+    let parentId: string | null | undefined;
+
+    if (parentRaw === undefined) {
+      parentId = undefined;
+    } else if (parentRaw === "" || parentRaw === "root" || parentRaw === "null") {
+      parentId = null;
+    } else {
+      parentId = parentRaw;
+    }
+
+    let cycleId: string | null | undefined;
+
+    if (cycleRaw === undefined) {
+      cycleId = undefined;
+    } else if (cycleRaw === "" || cycleRaw === "none" || cycleRaw === "null") {
+      cycleId = null;
+    } else {
+      cycleId = cycleRaw;
+    }
+
     const repo = triRepoForDb(c.env.DB);
 
     const issues = await runEffect(
-      repo.listIssues({ projectId: c.req.query("projectId"), status }),
+      repo.listIssues({ projectId: c.req.query("projectId"), status, parentId, cycleId }),
     );
 
     return c.json(issues);
@@ -750,6 +780,150 @@ export const createApp = () => {
     await syncCommentOutbound(c.env, repo, issue, body.bodyMd);
 
     return c.json(result.value, 201);
+  });
+
+  app.get("/api/cycles", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const cycles = await runEffect(repo.listCycles({ projectId: c.req.query("projectId") }));
+
+    return c.json(cycles);
+  });
+
+  app.post("/api/cycles", async (c) => {
+    const input = decodeJson(await c.req.text(), CreateCycleInput);
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.createCycle(input, c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "cycle", result.value.id, "created");
+
+    return c.json(result.value, 201);
+  });
+
+  app.patch("/api/cycles/:id", async (c) => {
+    const input = decodeJson(await c.req.text(), UpdateCycleInput);
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.updateCycle(c.req.param("id"), input, c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "cycle", result.value.id, "updated");
+
+    return c.json(result.value);
+  });
+
+  app.delete("/api/cycles/:id", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.deleteCycle(c.req.param("id"), c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "cycle", result.value.id, "deleted");
+
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/cycles/:id/rollover", async (c) => {
+    const text = await c.req.text();
+    const input = text.trim().length === 0 ? {} : decodeJson(text, RolloverCycleInput);
+    const repo = triRepoForDb(c.env.DB);
+
+    const result = await runEffect(
+      repo.rolloverCycle(c.req.param("id"), input.nextCycleId ?? undefined, c.get("auth").actor),
+    );
+
+    await broadcastMutation(c.env, result, "cycle", result.value.cycle.id, "rolled_over");
+
+    return c.json(result.value);
+  });
+
+  app.get("/api/issues/:id/relations", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const relations = await runEffect(repo.listRelations(c.req.param("id")));
+
+    return c.json(relations);
+  });
+
+  app.post("/api/issues/:id/relations", async (c) => {
+    const input = decodeJson(await c.req.text(), CreateIssueRelationInput);
+    const repo = triRepoForDb(c.env.DB);
+
+    const result = await runEffect(
+      repo.createRelation(
+        {
+          sourceIssueId: c.req.param("id"),
+          targetIssueId: input.targetIssueId,
+          kind: input.kind,
+        },
+        c.get("auth").actor,
+      ),
+    );
+
+    await broadcastMutation(c.env, result, "relation", result.value.id, "created");
+
+    return c.json(result.value, 201);
+  });
+
+  app.delete("/api/relations/:id", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.deleteRelation(c.req.param("id"), c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "relation", result.value.id, "deleted");
+
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/inbox", async (c) => {
+    const unreadRaw = c.req.query("unreadOnly");
+    const unreadOnly = unreadRaw === "1" || unreadRaw === "true";
+    const repo = triRepoForDb(c.env.DB);
+
+    const items = await runEffect(
+      repo.listInbox({ projectId: c.req.query("projectId"), unreadOnly }),
+    );
+
+    return c.json(items);
+  });
+
+  app.post("/api/inbox/read-all", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+
+    const result = await runEffect(
+      repo.markAllInboxRead(c.req.query("projectId"), c.get("auth").actor),
+    );
+
+    await broadcastMutation(c.env, result, "inbox", "all", "read_all");
+
+    return c.json({ ok: true, updated: result.value });
+  });
+
+  app.post("/api/inbox/:id/read", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.markInboxRead(c.req.param("id"), c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "inbox", result.value.id, "read");
+
+    return c.json(result.value);
+  });
+
+  app.delete("/api/inbox/:id", async (c) => {
+    const repo = triRepoForDb(c.env.DB);
+    const result = await runEffect(repo.deleteInboxItem(c.req.param("id"), c.get("auth").actor));
+
+    await broadcastMutation(c.env, result, "inbox", result.value.id, "deleted");
+
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/search", async (c) => {
+    const query = c.req.query("q") ?? "";
+    const limitRaw = c.req.query("limit");
+    const limitNumber = limitRaw === undefined ? undefined : Number(limitRaw);
+
+    const limit =
+      limitNumber !== undefined && Number.isFinite(limitNumber) && limitNumber > 0
+        ? Math.floor(limitNumber)
+        : undefined;
+
+    const repo = triRepoForDb(c.env.DB);
+    const hits = await runEffect(repo.searchWorkspace(query, c.req.query("projectId"), limit));
+
+    return c.json(hits);
   });
 
   app.get("/api/documents", async (c) => {

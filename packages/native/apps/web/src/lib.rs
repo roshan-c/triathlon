@@ -20,6 +20,7 @@ fn is_editing_text(s: &AppState) -> bool {
         || s.new_project_name.focused
         || s.new_token_name.focused
         || s.palette_query.focused
+        || s.quick_jump_query.focused
         || s.pr_inline_draft.focused
 }
 
@@ -37,6 +38,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
         return true;
     }
     if ev.key == Key::Escape {
+        if s.quick_jump_open {
+            s.close_quick_jump();
+            return true;
+        }
         if s.palette_open {
             s.close_palette();
             return true;
@@ -71,7 +76,7 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
         return true;
     }
 
-    if is_editing_text(s) || s.palette_open || s.new_issue_open {
+    if is_editing_text(s) || s.palette_open || s.new_issue_open || s.quick_jump_open {
         return false;
     }
 

@@ -10,12 +10,13 @@ use rune_kit::{
     SwipeActionTone, SwipeRow, TextArea, TextInput,
 };
 use triathlon_core::models::{
-    Document, Issue, PRIORITIES, PullRequest, STATUSES, format_bytes, priority_label, status_label,
+    Document, InboxItem, Issue, IssueRelation, PRIORITIES, PullRequest, STATUSES, format_bytes,
+    priority_label, status_label,
 };
 use triathlon_core::state::{AppState, DocMode, View};
 use triathlon_core::theme::{
-    self, ICON_BACK, ICON_CHECK, ICON_DOCS, ICON_EXTERNAL, ICON_GLOBE, ICON_ISSUES, ICON_PLUS,
-    ICON_PRS, ICON_REFRESH, ICON_SETTINGS,
+    self, ICON_BACK, ICON_CHECK, ICON_DOCS, ICON_EXTERNAL, ICON_GLOBE, ICON_INBOX, ICON_ISSUES,
+    ICON_LINK, ICON_PLUS, ICON_PRS, ICON_REFRESH, ICON_SEARCH, ICON_SETTINGS,
 };
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -26,6 +27,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let header = top_bar(s, &k, top, left, right);
     let body = match s.view {
         View::Issues => issues_tab(s, &k),
+        View::Inbox => inbox_tab(s, &k),
         View::Documents => documents_tab(s, &k),
         View::Prs => prs_tab(s, &k),
         View::Settings => settings_tab(s, &k),
@@ -70,18 +72,36 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(body),
     );
 
+    if s.status_message.as_deref() == Some("Link copied") {
+        page = page.child(toast_banner(&k));
+    }
+
     if kb > 0.0 {
         page = page.child(el().w_full().h(kb));
     } else {
         page = page.child(bottom_tab_bar(s, &k, bottom, left, right));
     }
 
-    if s.new_issue_open {
-        let sheet = new_issue_sheet(s, &k, top, bottom.max(kb));
-        el().w_full().h_full().child(page).child(sheet)
-    } else {
-        page
+    let mut root = el().w_full().h_full().child(page);
+    if s.quick_jump_open {
+        root = root.child(quick_jump_modal(s, &k, top, bottom.max(kb)));
     }
+    if s.new_issue_open {
+        root = root.child(new_issue_sheet(s, &k, top, bottom.max(kb)));
+    }
+    root
+}
+
+fn toast_banner(k: &Kit) -> El {
+    row()
+        .key("ios-toast")
+        .w_full()
+        .py(8.0)
+        .px(14.0)
+        .center()
+        .fill(k.c.layer_02)
+        .border_sides([1.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(text("Link copied").font(k.ty.small_medium).color(k.c.text_base))
 }
 
 fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
@@ -97,6 +117,7 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
             .and_then(|id| s.issues.iter().find(|i| &i.id == id))
             .map(|i| i.identifier.clone())
             .unwrap_or_else(|| "Issues".to_owned()),
+        View::Inbox => "Inbox".to_owned(),
         View::Documents => s
             .selected_doc_id
             .as_ref()
@@ -113,6 +134,7 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
     };
 
     let mut bar = row()
+        .key("ios-topbar")
         .w_full()
         .pt(top + 6.0)
         .pb(8.0)
@@ -125,6 +147,12 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
         .on_long_press(|s: &mut AppState, _, tx: &mut Tx| {
             tx.haptic(Haptic::Selection);
             s.start_sync();
+        })
+        .on_drag(|s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            if d.phase == Phase::Up && d.dy > 56.0 {
+                tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                s.start_sync();
+            }
         });
 
     if is_detail {
@@ -137,6 +165,7 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
                     View::Issues => s.selected_issue_id = None,
                     View::Documents => s.selected_doc_id = None,
                     View::Prs => s.selected_pr_id = None,
+                    View::Inbox => {}
                     View::Settings => {}
                 })
                 .child(
@@ -163,6 +192,24 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
         } else {
             k.c.border_strong
         }));
+
+    let queued = s.outbox_len();
+    if queued > 0 {
+        bar = bar.child(
+            el().key("nav-outbox-badge")
+                .h(24.0)
+                .px(7.0)
+                .radius(999.0)
+                .center()
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    text(format!("{queued} queued"))
+                        .font(k.ty.small.mono())
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
 
     if !is_detail && s.view != View::Settings && !s.projects.is_empty() {
         bar = bar.child(
@@ -194,6 +241,18 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
         );
     }
 
+    if s.view == View::Documents && s.selected_doc_id.is_none() {
+        bar = bar.child(
+            el().key("nav-new-doc")
+                .size(36.0, 36.0)
+                .radius(8.0)
+                .center()
+                .fill(k.c.layer_01)
+                .on_press(|s: &mut AppState| s.create_new_document())
+                .child(icon(&ICON_PLUS, 16.0).color(k.c.text_base)),
+        );
+    }
+
     if s.view == View::Prs && s.selected_pr_id.is_some() {
         bar = bar
             .child(
@@ -213,6 +272,26 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
                     .build(k)
                     .key("nav-pr-merge"),
             );
+    }
+
+    if s.view == View::Issues
+        && let Some(issue) = s
+            .selected_issue_id
+            .as_ref()
+            .and_then(|id| s.issues.iter().find(|i| &i.id == id))
+    {
+        let url = share_url(s, &format!("?issue={}", issue.id));
+        bar = bar.child(share_button(url, k));
+    }
+
+    if s.view == View::Documents
+        && let Some(doc) = s
+            .selected_doc_id
+            .as_ref()
+            .and_then(|id| s.documents.iter().find(|d| &d.id == id))
+    {
+        let url = share_url(s, &format!("?doc={}", doc.id));
+        bar = bar.child(share_button(url, k));
     }
 
     if s.view == View::Documents
@@ -245,6 +324,14 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
 
     if !is_detail && s.view != View::Settings {
         bar = bar.child(
+            el().key("nav-quick-jump")
+                .size(36.0, 36.0)
+                .radius(8.0)
+                .center()
+                .on_press(|s: &mut AppState| s.open_quick_jump())
+                .child(icon(&ICON_SEARCH, 16.0).color(k.c.text_muted)),
+        );
+        bar = bar.child(
             el().key("nav-refresh")
                 .size(36.0, 36.0)
                 .radius(8.0)
@@ -261,6 +348,28 @@ fn top_bar(s: &AppState, k: &Kit, top: f32, left: f32, right: f32) -> El {
     bar
 }
 
+fn share_url(s: &AppState, query: &str) -> String {
+    let base = s.server_url.text.trim().trim_end_matches('/');
+    if base.is_empty() {
+        format!("/{query}")
+    } else {
+        format!("{base}/{query}")
+    }
+}
+
+fn share_button(url: String, k: &Kit) -> El {
+    el().key("nav-share")
+        .size(36.0, 36.0)
+        .radius(8.0)
+        .center()
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            tx.copy(url.clone());
+            tx.haptic(Haptic::Selection);
+            s.status_message = Some("Link copied".to_owned());
+        })
+        .child(icon(&ICON_LINK, 16.0).color(k.c.text_muted))
+}
+
 fn bottom_tab_bar(s: &AppState, k: &Kit, bottom: f32, left: f32, right: f32) -> El {
     row()
         .w_full()
@@ -270,9 +379,18 @@ fn bottom_tab_bar(s: &AppState, k: &Kit, bottom: f32, left: f32, right: f32) -> 
         .pr(right + 8.0)
         .fill(k.c.bg_base)
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-        .child(tab_item("tab-issues", "Issues", &ICON_ISSUES, s.view == View::Issues, View::Issues, k))
-        .child(tab_item("tab-docs", "Docs", &ICON_DOCS, s.view == View::Documents, View::Documents, k))
-        .child(tab_item("tab-prs", "PRs", &ICON_PRS, s.view == View::Prs, View::Prs, k))
+        .child(tab_item("tab-issues", "Issues", &ICON_ISSUES, s.view == View::Issues, View::Issues, k, false))
+        .child(tab_item(
+            "tab-inbox",
+            "Inbox",
+            &ICON_INBOX,
+            s.view == View::Inbox,
+            View::Inbox,
+            k,
+            s.unread_inbox_count() > 0,
+        ))
+        .child(tab_item("tab-docs", "Docs", &ICON_DOCS, s.view == View::Documents, View::Documents, k, false))
+        .child(tab_item("tab-prs", "PRs", &ICON_PRS, s.view == View::Prs, View::Prs, k, false))
         .child(tab_item(
             "tab-settings",
             "Settings",
@@ -280,6 +398,7 @@ fn bottom_tab_bar(s: &AppState, k: &Kit, bottom: f32, left: f32, right: f32) -> 
             s.view == View::Settings,
             View::Settings,
             k,
+            false,
         ))
 }
 
@@ -290,8 +409,21 @@ fn tab_item(
     active: bool,
     target: View,
     k: &Kit,
+    dot: bool,
 ) -> El {
     let tint = if active { k.c.text_base } else { k.c.text_faint };
+    let mut icon_row = row()
+        .items_center()
+        .gap(4.0)
+        .child(icon(sym, 17.0).color(tint));
+    if dot {
+        icon_row = icon_row.child(
+            el().key("tab-inbox-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(theme::status_color("in_review")),
+        );
+    }
     col()
         .key(key)
         .grow(1.0)
@@ -304,7 +436,7 @@ fn tab_item(
                 s.set_view(target);
             }
         })
-        .child(icon(sym, 17.0).color(tint))
+        .child(icon_row)
         .child(text(label).font(k.ty.small).color(tint))
 }
 
@@ -384,6 +516,8 @@ fn issues_tab(s: &AppState, k: &Kit) -> El {
         .key("ios-issues-list")
         .w_full()
         .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
         .shrink()
         .scroll(ScrollSpec { stick_bottom: false });
 
@@ -391,6 +525,7 @@ fn issues_tab(s: &AppState, k: &Kit) -> El {
         list = list.child(
             col()
                 .w_full()
+                .min_w(0.0)
                 .py(56.0)
                 .items_center()
                 .gap(10.0)
@@ -403,13 +538,48 @@ fn issues_tab(s: &AppState, k: &Kit) -> El {
                         .build(k),
                 ),
         );
+    } else if s.status_filter.is_none() && s.search.text.trim().is_empty() {
+        let group_order = ["in_progress", "in_review", "todo", "backlog", "done", "canceled"];
+        for st in group_order {
+            let group: Vec<&Issue> = issues.iter().copied().filter(|i| i.status == st).collect();
+            if group.is_empty() {
+                continue;
+            }
+            list = list.child(status_group_header(st, group.len(), k));
+            for issue in group {
+                list = list.child(issue_row(s, issue, k));
+            }
+        }
     } else {
         for issue in issues {
             list = list.child(issue_row(s, issue, k));
         }
     }
 
-    col().w_full().h_full().child(filters).child(search_bar).child(list)
+    col().w_full().h_full().min_w(0.0).min_h(0.0).child(filters).child(search_bar).child(list)
+}
+
+fn status_group_header(status: &str, count: usize, k: &Kit) -> El {
+    row()
+        .key(format!("grp-{status}"))
+        .w_full()
+        .h(28.0)
+        .px(14.0)
+        .gap(8.0)
+        .items_center()
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(theme::status_color(status)))
+        .child(
+            text(status_label(status).to_owned())
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(count.to_string())
+                .font(k.ty.small.mono())
+                .color(k.c.text_faint),
+        )
 }
 
 fn filter_pill(label: &str, value: Option<&'static str>, active: bool, k: &Kit) -> El {
@@ -513,6 +683,29 @@ fn issue_row(s: &AppState, issue: &Issue, k: &Kit) -> El {
 fn issue_detail_view(s: &AppState, issue: &Issue, k: &Kit) -> El {
     let title_style = TextStyle::new(18.0, 600.0).lh(24.0);
 
+    let cycle_label = issue
+        .cycle_id
+        .as_deref()
+        .and_then(|cid| s.cycle_name(cid))
+        .unwrap_or_else(|| "No cycle".to_owned());
+    let cycle_issue_id = issue.id.clone();
+    let cycle_chip = row()
+        .key("cycle-chip")
+        .h(32.0)
+        .px(10.0)
+        .radius(999.0)
+        .gap(6.0)
+        .items_center()
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+        .on_press(move |s: &mut AppState| s.cycle_issue_cycle_by_id(cycle_issue_id.clone()))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(theme::status_color("in_review")))
+        .child(
+            text(format!("Cycle: {cycle_label}"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+
     let mut statuses_row1 = row().gap(6.0).items_center();
     let mut statuses_row2 = row().gap(6.0).items_center();
     for (idx, st) in STATUSES.iter().enumerate() {
@@ -572,7 +765,139 @@ fn issue_detail_view(s: &AppState, issue: &Issue, k: &Kit) -> El {
         Markdown::new(&issue.body_md).scroll_wide(true).build(k)
     };
 
-    let mut comments = col().w_full().gap(8.0);
+    let subs = s.sub_issues(&issue.id);
+    let mut sub_section: Option<El> = None;
+    if !subs.is_empty() {
+        let done = subs.iter().filter(|sub| sub.status == "done").count();
+        let total = subs.len();
+        let mut sub_col = col()
+            .key("sub-issues")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("Sub-issues")
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_muted),
+                    )
+                    .child(
+                        text(format!("{done}/{total}"))
+                            .font(k.ty.small.mono())
+                            .color(k.c.text_faint),
+                    ),
+            );
+        for sub in subs {
+            let sub_id = sub.id.clone();
+            let status = sub.status.clone();
+            let identifier = sub.identifier.clone();
+            let title = sub.title.clone();
+            sub_col = sub_col.child(
+                row()
+                    .key(format!("sub-issue-{}", sub.id))
+                    .w_full()
+                    .min_w(0.0)
+                    .min_h(38.0)
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .on_press(move |s: &mut AppState| s.open_issue(sub_id.clone()))
+                    .child(el().size(7.0, 7.0).radius(4.0).fill(theme::status_color(&status)))
+                    .child(
+                        text(identifier)
+                            .font(k.ty.small.mono())
+                            .color(k.c.text_faint),
+                    )
+                    .child(
+                        text(title)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    ),
+            );
+        }
+        sub_section = Some(sub_col);
+    }
+
+    let rels: Vec<&IssueRelation> = s
+        .relations
+        .iter()
+        .filter(|rel| rel.source_issue_id == issue.id || rel.target_issue_id == issue.id)
+        .collect();
+    let mut rel_section: Option<El> = None;
+    if !rels.is_empty() {
+        let mut rel_col = col()
+            .key("relations")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .child(
+                text("Relations")
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_muted),
+            );
+        for rel in rels {
+            let blocked_by_kind = rel.kind == "blocked_by";
+            let (label, target_id) = if blocked_by_kind {
+                if rel.source_issue_id == issue.id {
+                    ("Blocked by", rel.target_issue_id.clone())
+                } else {
+                    ("Blocks", rel.source_issue_id.clone())
+                }
+            } else if rel.source_issue_id == issue.id {
+                ("Blocks", rel.target_issue_id.clone())
+            } else {
+                ("Blocked by", rel.source_issue_id.clone())
+            };
+            let target_label = s
+                .issues
+                .iter()
+                .find(|candidate| candidate.id == target_id)
+                .map(|candidate| format!("{} {}", candidate.identifier, candidate.title))
+                .unwrap_or_else(|| target_id.clone());
+            let open_id = target_id.clone();
+            rel_col = rel_col.child(
+                row()
+                    .key(format!("rel-{}", rel.id))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .on_press(move |s: &mut AppState| s.open_issue(open_id.clone()))
+                    .child(
+                        text(label.to_owned())
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted),
+                    )
+                    .child(
+                        text(target_label)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    ),
+            );
+        }
+        rel_section = Some(rel_col);
+    }
+
+    let mut comments = col().w_full().min_w(0.0).gap(8.0);
     if s.loading_detail {
         comments = comments.child(text("Loading…").font(k.ty.small).color(k.c.text_faint));
     } else {
@@ -580,6 +905,7 @@ fn issue_detail_view(s: &AppState, issue: &Issue, k: &Kit) -> El {
             comments = comments.child(
                 col()
                     .w_full()
+                    .min_w(0.0)
                     .padding(12.0)
                     .gap(4.0)
                     .radius(8.0)
@@ -613,22 +939,40 @@ fn issue_detail_view(s: &AppState, issue: &Issue, k: &Kit) -> El {
                 .key("ios-comment-send"),
         );
 
-    col()
-        .key("ios-issue-detail")
+    let mut detail = col()
         .w_full()
-        .h_full()
-        .scroll(ScrollSpec { stick_bottom: false })
+        .min_w(0.0)
         .padding(16.0)
         .gap(14.0)
         .child(text(issue.title.clone()).font(title_style).color(k.c.text_base).wrap())
+        .child(cycle_chip)
         .child(col().gap(6.0).child(statuses_row1).child(statuses_row2))
         .child(prios)
         .child(el().w_full().h(1.0).fill(k.c.border_weak))
-        .child(body_el)
+        .child(body_el);
+
+    if let Some(subs_el) = sub_section {
+        detail = detail.child(el().w_full().h(1.0).fill(k.c.border_weak)).child(subs_el);
+    }
+    if let Some(rels_el) = rel_section {
+        detail = detail.child(el().w_full().h(1.0).fill(k.c.border_weak)).child(rels_el);
+    }
+
+    detail = detail
         .child(el().w_full().h(1.0).fill(k.c.border_weak))
         .child(text("Comments").font(k.ty.ui_medium).color(k.c.text_muted))
         .child(comments)
-        .child(composer)
+        .child(composer);
+
+    col()
+        .key("ios-issue-detail")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .shrink()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(detail)
 }
 
 fn documents_tab(s: &AppState, k: &Kit) -> El {
@@ -820,6 +1164,9 @@ fn prs_tab(s: &AppState, k: &Kit) -> El {
         .key("ios-prs-list")
         .w_full()
         .h_full()
+        .min_h(0.0)
+        .min_w(0.0)
+        .shrink()
         .scroll(ScrollSpec { stick_bottom: false });
 
     if prs.is_empty() {
@@ -894,6 +1241,429 @@ fn pr_row(s: &AppState, pr: &PullRequest, k: &Kit) -> El {
     .build(k)
 }
 
+fn inbox_tab(s: &AppState, k: &Kit) -> El {
+    let unread = s.unread_inbox_count();
+    let header = row()
+        .key("inbox-header")
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(8.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(
+            col()
+                .gap(2.0)
+                .child(text("Notifications").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text(format!("{unread} unread"))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        )
+        .child(
+            Button::new("Mark all read")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.mark_all_inbox_read())
+                .build(k)
+                .key("inbox-mark-all"),
+        );
+
+    let mut list = col()
+        .key("ios-inbox-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .shrink()
+        .scroll(ScrollSpec { stick_bottom: false });
+
+    if s.inbox.is_empty() {
+        list = list.child(
+            col()
+                .key("inbox-empty")
+                .w_full()
+                .min_w(0.0)
+                .py(56.0)
+                .items_center()
+                .gap(6.0)
+                .child(text("Inbox zero").font(k.ty.ui_medium).color(k.c.text_muted))
+                .child(
+                    text("Mentions, review requests, and updates appear here.")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    } else {
+        for item in &s.inbox {
+            list = list.child(inbox_row(s, item, k));
+        }
+    }
+
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(header)
+        .child(list)
+}
+
+fn inbox_kind_label(kind: &str) -> String {
+    match kind {
+        "review_requested" => "REVIEW".to_owned(),
+        other => other.replace('_', " ").to_uppercase(),
+    }
+}
+
+fn inbox_row(s: &AppState, item: &InboxItem, k: &Kit) -> El {
+    let read = item.read_at.is_some();
+    let item_open = item.clone();
+    let id_read = item.id.clone();
+    let id_dismiss = item.id.clone();
+
+    let mut meta = row().gap(6.0).items_center();
+    if !read {
+        meta = meta.child(
+            el().key(format!("inbox-dot-{}", item.id))
+                .size(7.0, 7.0)
+                .radius(4.0)
+                .fill(theme::status_color("in_review")),
+        );
+    }
+    meta = meta
+        .child(
+            text(inbox_kind_label(&item.kind))
+                .font(k.ty.small.mono())
+                .color(k.c.text_faint),
+        )
+        .child(
+            text(item.entity_type.to_uppercase())
+                .font(k.ty.small.mono())
+                .color(k.c.text_faint),
+        );
+
+    let title_style = if read { k.ty.ui } else { k.ty.ui_medium };
+    let content = col()
+        .key(format!("inbox-{}", item.id))
+        .w_full()
+        .min_w(0.0)
+        .min_h(64.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(4.0)
+        .fill(if read { k.c.bg_base } else { k.c.layer_01 })
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .on_press(move |s: &mut AppState| s.open_inbox_item(&item_open))
+        .child(meta)
+        .child(
+            text(item.title.clone())
+                .font(title_style)
+                .color(k.c.text_base)
+                .wrap(),
+        )
+        .child(
+            text(item.body.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+
+    SwipeRow::new(
+        format!("sw-inbox-{}", item.id),
+        format!("inbox:{}", item.id),
+        &s.swipe_rows,
+        content,
+    )
+    .surface_fill(k.c.bg_base)
+    .trailing(
+        SwipeAction::new("read", "Read")
+            .icon(&ICON_CHECK)
+            .tone(SwipeActionTone::Info)
+            .on_trigger_tx(move |s: &mut AppState, tx: &mut Tx| {
+                tx.haptic(Haptic::Selection);
+                s.mark_inbox_read(id_read.clone());
+            }),
+    )
+    .trailing(
+        SwipeAction::new("dismiss", "Dismiss")
+            .danger()
+            .on_trigger_tx(move |s: &mut AppState, tx: &mut Tx| {
+                tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                s.dismiss_inbox_item(id_dismiss.clone());
+            }),
+    )
+    .bind(|s: &mut AppState| &mut s.swipe_rows)
+    .build(k)
+}
+
+fn quick_jump_modal(s: &AppState, k: &Kit, top: f32, bottom: f32) -> El {
+    let q = s.quick_jump_query.text.trim().to_lowercase();
+    let matches = |value: &str| q.is_empty() || value.to_lowercase().contains(&q);
+    let mut rows = col().w_full().min_w(0.0).gap(2.0);
+    let mut shown = 0usize;
+
+    if s.searching {
+        rows = rows.child(
+            row()
+                .key("qj-searching")
+                .w_full()
+                .py(6.0)
+                .center()
+                .child(
+                    text("Searching…")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    }
+
+    for issue in s
+        .issues
+        .iter()
+        .filter(|issue| matches(&format!("{} {}", issue.identifier, issue.title)))
+        .take(6)
+    {
+        shown += 1;
+        let id = issue.id.clone();
+        rows = rows.child(
+            row()
+                .key(format!("qj-issue-{}", issue.id))
+                .w_full()
+                .min_w(0.0)
+                .h(36.0)
+                .px(8.0)
+                .radius(6.0)
+                .gap(8.0)
+                .items_center()
+                .on_press(move |s: &mut AppState| {
+                    s.close_quick_jump();
+                    s.set_view(View::Issues);
+                    s.open_issue(id.clone());
+                })
+                .child(
+                    text(issue.identifier.clone())
+                        .font(k.ty.small.mono())
+                        .color(k.c.text_faint),
+                )
+                .child(
+                    text(issue.title.clone())
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate_fade(),
+                ),
+        );
+    }
+
+    for doc in s
+        .documents
+        .iter()
+        .filter(|doc| matches(&format!("{} {}", doc.slug, doc.title)))
+        .take(4)
+    {
+        shown += 1;
+        let id = doc.id.clone();
+        rows = rows.child(
+            row()
+                .key(format!("qj-doc-{}", doc.id))
+                .w_full()
+                .min_w(0.0)
+                .h(36.0)
+                .px(8.0)
+                .radius(6.0)
+                .gap(8.0)
+                .items_center()
+                .on_press(move |s: &mut AppState| {
+                    s.close_quick_jump();
+                    s.set_view(View::Documents);
+                    s.open_document(id.clone());
+                })
+                .child(icon(&ICON_DOCS, 14.0).color(k.c.text_faint))
+                .child(
+                    text(doc.title.clone())
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate_fade(),
+                ),
+        );
+    }
+
+    for pr in s
+        .pull_requests
+        .iter()
+        .filter(|pr| matches(&format!("#{} {}", pr.github_number, pr.title)))
+        .take(4)
+    {
+        shown += 1;
+        let id = pr.id.clone();
+        rows = rows.child(
+            row()
+                .key(format!("qj-pr-{}", pr.id))
+                .w_full()
+                .min_w(0.0)
+                .h(36.0)
+                .px(8.0)
+                .radius(6.0)
+                .gap(8.0)
+                .items_center()
+                .on_press(move |s: &mut AppState| {
+                    s.close_quick_jump();
+                    s.set_view(View::Prs);
+                    s.open_pr(id.clone());
+                })
+                .child(icon(&ICON_PRS, 14.0).color(k.c.text_faint))
+                .child(
+                    text(pr.title.clone())
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate_fade(),
+                ),
+        );
+    }
+
+    if !s.search_results.is_empty() {
+        rows = rows.child(
+            row()
+                .w_full()
+                .pt(6.0)
+                .pb(2.0)
+                .child(
+                    text("Workspace search")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+    for (idx, hit) in s.search_results.iter().enumerate() {
+        shown += 1;
+        let hit_clone = hit.clone();
+        let snippet = if hit.snippet.trim().is_empty() {
+            hit.identifier.clone()
+        } else {
+            hit.snippet.clone()
+        };
+        rows = rows.child(
+            row()
+                .key(format!("qj-hit-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .min_h(40.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .gap(8.0)
+                .items_center()
+                .fill(k.c.layer_01)
+                .on_press(move |s: &mut AppState| s.open_search_hit(&hit_clone))
+                .child(icon(&ICON_SEARCH, 13.0).color(k.c.text_faint))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(hit.title.clone())
+                                .font(k.ty.ui)
+                                .color(k.c.text_base)
+                                .wrap(),
+                        )
+                        .child(
+                            text(snippet)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap(),
+                        ),
+                ),
+        );
+    }
+
+    if shown == 0 && !s.searching {
+        let msg = if q.is_empty() {
+            "Type to search issues, docs, and PRs"
+        } else {
+            "No matching issues, docs, or PRs"
+        };
+        rows = rows.child(
+            row()
+                .w_full()
+                .py(20.0)
+                .center()
+                .child(text(msg).font(k.ty.small).color(k.c.text_faint)),
+        );
+    }
+
+    let results = col()
+        .key("quick-jump-results")
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .shrink()
+        .max_h(330.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(rows);
+
+    let sheet = col()
+        .key("quick-jump-modal")
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Quick Jump")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    Button::new("Close")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.close_quick_jump())
+                        .build(k)
+                        .key("quick-jump-close"),
+                ),
+        )
+        .child(
+            TextInput::new(&s.quick_jump_query)
+                .placeholder("Search issues, docs, PRs…")
+                .width(None)
+                .on_edit(|s: &mut AppState| {
+                    s.run_workspace_search();
+                    &mut s.quick_jump_query
+                })
+                .build(k)
+                .w_full()
+                .key("quick-jump-input"),
+        )
+        .child(results);
+
+    el().key("quick-jump-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .pt(top + 40.0)
+        .pb(bottom + 16.0)
+        .px(14.0)
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 180))
+        .on_press(|s: &mut AppState| s.close_quick_jump())
+        .child(sheet)
+}
+
 fn settings_tab(s: &AppState, k: &Kit) -> El {
     let mut card = col()
         .w_full()
@@ -953,10 +1723,10 @@ fn settings_tab(s: &AppState, k: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
+        .min_w(0.0)
         .shrink()
         .scroll(ScrollSpec { stick_bottom: false })
-        .padding(16.0)
-        .child(card)
+        .child(col().w_full().min_w(0.0).padding(16.0).child(card))
 }
 
 fn new_issue_sheet(s: &AppState, k: &Kit, top: f32, bottom: f32) -> El {

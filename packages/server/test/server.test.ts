@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { Effect, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 
@@ -6,13 +8,17 @@ import { NotFoundError } from "@triathlon/protocol";
 import type {
   ApiTokenInfo,
   CreateTokenResponse,
+  Cycle,
   Document,
   DocumentLink,
+  InboxItem,
   Issue,
   IssueComment,
   IssueDetailResponse,
+  IssueRelation,
   Project,
   PullRequest,
+  SearchHit,
   SyncResponse,
   TriPushResponse,
 } from "@triathlon/protocol";
@@ -26,11 +32,13 @@ import {
 } from "../src/auth.ts";
 import {
   extractPrIssueReferences,
+  processGitHubWebhook,
   signWebhookPayload,
   verifyWebhookSignature,
 } from "../src/github.ts";
 import { handleMcpRequest } from "../src/mcp.ts";
 import type { DocumentWithLinks, MutationResult, TriRepoService } from "../src/repo.ts";
+import { triRepoForDb } from "../src/repo.ts";
 
 const sampleProject: Project = {
   id: "project-1",
@@ -45,6 +53,8 @@ const sampleProject: Project = {
 const sampleIssue: Issue = {
   id: "issue-1",
   projectId: "project-1",
+  parentId: null,
+  cycleId: null,
   number: 1,
   identifier: "TRI-1",
   title: "Test Issue",
@@ -81,6 +91,28 @@ const fakeRepo: TriRepoService = {
   updateIssue: () => Effect.succeed(issueMutation()),
   deleteIssue: () => unavailableEffect<MutationResult<Issue>>(),
   addComment: () => unavailableEffect<MutationResult<IssueComment>>(),
+  listCycles: () => Effect.succeed([]),
+  getCycle: () => unavailableEffect<Cycle>(),
+  createCycle: () => unavailableEffect<MutationResult<Cycle>>(),
+  updateCycle: () => unavailableEffect<MutationResult<Cycle>>(),
+  deleteCycle: () => unavailableEffect<MutationResult<Cycle>>(),
+  rolloverCycle: () =>
+    unavailableEffect<
+      MutationResult<{
+        readonly cycle: Cycle;
+        readonly nextCycle: Cycle;
+        readonly movedIssueCount: number;
+      }>
+    >(),
+  listRelations: () => Effect.succeed([]),
+  createRelation: () => unavailableEffect<MutationResult<IssueRelation>>(),
+  deleteRelation: () => unavailableEffect<MutationResult<IssueRelation>>(),
+  listInbox: () => Effect.succeed([]),
+  createInboxItem: () => unavailableEffect<MutationResult<InboxItem>>(),
+  markInboxRead: () => unavailableEffect<MutationResult<InboxItem>>(),
+  markAllInboxRead: () => unavailableEffect<MutationResult<number>>(),
+  deleteInboxItem: () => unavailableEffect<MutationResult<InboxItem>>(),
+  searchWorkspace: () => Effect.succeed([]),
   listDocuments: () => Effect.succeed([]),
   listProjectDocumentBlobKeys: () => Effect.succeed([]),
   getDocument: () => unavailableEffect<DocumentWithLinks>(),
@@ -282,7 +314,12 @@ describe("MCP JSON-RPC handling", () => {
     expect(names).toContain("create_issue");
     expect(names).toContain("list_documents");
     expect(names).toContain("list_prs");
-    expect(names.length).toBe(13);
+    expect(names).toContain("search_workspace");
+    expect(names).toContain("list_cycles");
+    expect(names).toContain("create_cycle");
+    expect(names).toContain("list_inbox");
+    expect(names).toContain("mark_inbox_read");
+    expect(names.length).toBe(18);
   });
 
   it("dispatches tools/call for list_projects", async () => {
@@ -327,5 +364,569 @@ describe("MCP JSON-RPC handling", () => {
     expect(response.status).toBe(200);
     expect(body.result?.isError).toBe(true);
     expect(text).toContain("Not implemented in test double");
+  });
+});
+
+type SqliteBindValue = string | number | bigint | null | Uint8Array;
+
+const d1Meta = (lastRowId: number, changes: number) => ({
+  duration: 0,
+  size_after: 0,
+  rows_read: 0,
+  rows_written: 0,
+  last_row_id: lastRowId,
+  changed_db: changes > 0,
+  changes,
+});
+
+class SqliteD1Statement {
+  constructor(
+    private readonly database: DatabaseSync,
+    private readonly query: string,
+    private readonly parameters: ReadonlyArray<SqliteBindValue> = [],
+  ) {}
+
+  bind(...values: SqliteBindValue[]): SqliteD1Statement {
+    return new SqliteD1Statement(this.database, this.query, values);
+  }
+
+  async first<T = Record<string, SqliteBindValue>>(): Promise<T | null> {
+    const row = this.database.prepare(this.query).get(...this.parameters);
+
+    // SAFETY: node:sqlite returns the row shape selected by the SQL projection.
+    return (row ?? null) as T | null;
+  }
+
+  async run<T = Record<string, SqliteBindValue>>(): Promise<D1Result<T>> {
+    const result = this.database.prepare(this.query).run(...this.parameters);
+
+    return {
+      success: true,
+      results: [],
+      meta: d1Meta(Number(result.lastInsertRowid), Number(result.changes)),
+    };
+  }
+
+  async all<T = Record<string, SqliteBindValue>>(): Promise<D1Result<T>> {
+    const rows = this.database.prepare(this.query).all(...this.parameters);
+    // SAFETY: node:sqlite returns row objects matching the requested row type.
+    const results = rows as T[];
+
+    return { success: true, results, meta: d1Meta(0, 0) };
+  }
+
+  raw<T = SqliteBindValue[]>(options: { columnNames: true }): Promise<[string[], ...T[]]>;
+  raw<T = SqliteBindValue[]>(options?: { columnNames?: false }): Promise<T[]>;
+  async raw<T = SqliteBindValue[]>(options?: {
+    columnNames?: boolean;
+  }): Promise<T[] | [string[], ...T[]]> {
+    const rows = this.database.prepare(this.query).all(...this.parameters);
+    const values: T[] = [];
+
+    for (const row of rows) {
+      // SAFETY: node:sqlite row values match the selected SQLite columns.
+      values.push(Object.values(row) as T);
+    }
+
+    if (options?.columnNames === true) {
+      const columns = rows.length > 0 ? Object.keys(rows[0] ?? {}) : [];
+
+      return [columns, ...values];
+    }
+
+    return values;
+  }
+}
+
+class SqliteD1Database {
+  constructor(private readonly database: DatabaseSync) {}
+
+  prepare(query: string): D1PreparedStatement {
+    // SAFETY: SqliteD1Statement implements the D1 prepared statement methods used by the repo.
+    return new SqliteD1Statement(this.database, query) as D1PreparedStatement;
+  }
+
+  async batch<T = Record<string, SqliteBindValue>>(
+    statements: D1PreparedStatement[],
+  ): Promise<D1Result<T>[]> {
+    const results: D1Result<T>[] = [];
+
+    this.database.exec("BEGIN");
+
+    try {
+      for (const statement of statements) {
+        results.push(await statement.run<T>());
+      }
+
+      this.database.exec("COMMIT");
+
+      return results;
+    } catch (error) {
+      this.database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  async exec(query: string): Promise<D1ExecResult> {
+    this.database.exec(query);
+
+    return { count: 1, duration: 0 };
+  }
+
+  withSession(): D1DatabaseSession {
+    return this;
+  }
+
+  getBookmark(): string | null {
+    return null;
+  }
+
+  async dump(): Promise<ArrayBuffer> {
+    return new ArrayBuffer(0);
+  }
+}
+
+const createSqliteD1 = (database: DatabaseSync): D1Database => new SqliteD1Database(database);
+
+const freshRepo = () => {
+  const sqlite = new DatabaseSync(":memory:");
+
+  sqlite.exec("PRAGMA foreign_keys = ON;");
+
+  for (const file of [
+    "0001_initial.sql",
+    "0002_document_formats.sql",
+    "0003_cycles_subissues_inbox_fts.sql",
+  ]) {
+    const migrationUrl = new URL(`../migrations/${file}`, import.meta.url);
+    const sql = readFileSync(migrationUrl.pathname, "utf8");
+
+    sqlite.exec(sql);
+  }
+
+  return { repo: triRepoForDb(createSqliteD1(sqlite)), sqlite };
+};
+
+const run = <A, E>(effect: Effect.Effect<A, E>): Promise<A> => Effect.runPromise(effect);
+
+describe("Cycles and rollover", () => {
+  it("creates cycles, rolls over open issues, and completes the old cycle", async () => {
+    const { repo } = freshRepo();
+    const project = await run(repo.createProject({ key: "CYC", name: "Cycle Test" }, "tester"));
+
+    const cycleResult = await run(
+      repo.createCycle(
+        {
+          projectId: project.value.id,
+          name: "Sprint 1",
+          startsAt: "2026-01-01T00:00:00.000Z",
+          endsAt: "2026-01-14T00:00:00.000Z",
+        },
+        "tester",
+      ),
+    );
+
+    const openIssue = await run(
+      repo.createIssue(
+        {
+          projectId: project.value.id,
+          title: "Open task",
+          cycleId: cycleResult.value.id,
+        },
+        "tester",
+      ),
+    );
+
+    const doneIssue = await run(
+      repo.createIssue(
+        {
+          projectId: project.value.id,
+          title: "Done task",
+          status: "done",
+          cycleId: cycleResult.value.id,
+        },
+        "tester",
+      ),
+    );
+
+    const rollover = await run(repo.rolloverCycle(cycleResult.value.id, undefined, "tester"));
+
+    expect(rollover.value.cycle.status).toBe("completed");
+    expect(rollover.value.nextCycle.status).toBe("active");
+    expect(rollover.value.movedIssueCount).toBe(1);
+
+    const openAfter = await run(repo.getIssueEntity(openIssue.value.id));
+    const doneAfter = await run(repo.getIssueEntity(doneIssue.value.id));
+
+    expect(openAfter.cycleId).toBe(rollover.value.nextCycle.id);
+    expect(doneAfter.cycleId).toBe(cycleResult.value.id);
+
+    const cycles = await run(repo.listCycles({ projectId: project.value.id }));
+
+    expect(cycles.length).toBe(2);
+
+    const synced = await run(repo.getSyncSince(0, project.value.id));
+
+    expect(synced.cycles.length).toBe(2);
+    expect(synced.issues.length).toBe(2);
+    expect(Array.isArray(synced.relations)).toBe(true);
+    expect(Array.isArray(synced.inbox)).toBe(true);
+  });
+
+  it("rolls over into an explicitly provided next cycle", async () => {
+    const { repo } = freshRepo();
+    const project = await run(repo.createProject({ key: "ROP", name: "Rollover" }, "tester"));
+
+    const first = await run(
+      repo.createCycle(
+        {
+          projectId: project.value.id,
+          name: "Sprint A",
+          startsAt: "2026-01-01T00:00:00.000Z",
+          endsAt: "2026-01-14T00:00:00.000Z",
+        },
+        "tester",
+      ),
+    );
+
+    const second = await run(
+      repo.createCycle(
+        {
+          projectId: project.value.id,
+          name: "Sprint B",
+          startsAt: "2026-01-15T00:00:00.000Z",
+          endsAt: "2026-01-28T00:00:00.000Z",
+          status: "upcoming",
+        },
+        "tester",
+      ),
+    );
+
+    const issue = await run(
+      repo.createIssue(
+        { projectId: project.value.id, title: "Carry over", cycleId: first.value.id },
+        "tester",
+      ),
+    );
+
+    const rollover = await run(repo.rolloverCycle(first.value.id, second.value.id, "tester"));
+    const moved = await run(repo.getIssueEntity(issue.value.id));
+
+    expect(rollover.value.nextCycle.id).toBe(second.value.id);
+    expect(moved.cycleId).toBe(second.value.id);
+  });
+});
+
+describe("Sub-issues and relations", () => {
+  it("stores parent ids, filters sub-issues, and manages relations", async () => {
+    const { repo } = freshRepo();
+    const project = await run(repo.createProject({ key: "REL", name: "Relations" }, "tester"));
+
+    const parent = await run(
+      repo.createIssue({ projectId: project.value.id, title: "Parent" }, "tester"),
+    );
+
+    const child = await run(
+      repo.createIssue(
+        { projectId: project.value.id, title: "Child", parentId: parent.value.id },
+        "tester",
+      ),
+    );
+
+    expect(child.value.parentId).toBe(parent.value.id);
+
+    const children = await run(
+      repo.listIssues({ projectId: project.value.id, parentId: parent.value.id }),
+    );
+
+    expect(children.map((issue) => issue.id)).toEqual([child.value.id]);
+
+    const relation = await run(
+      repo.createRelation(
+        {
+          sourceIssueId: parent.value.id,
+          targetIssueId: child.value.id,
+          kind: "blocks",
+        },
+        "tester",
+      ),
+    );
+
+    const relations = await run(repo.listRelations(child.value.id));
+
+    expect(relations.length).toBe(1);
+    expect(relations[0]?.kind).toBe("blocks");
+    expect(relations[0]?.sourceIssueId).toBe(parent.value.id);
+
+    const synced = await run(repo.getSyncSince(0, project.value.id));
+
+    expect(synced.relations.length).toBe(1);
+
+    await run(repo.deleteRelation(relation.value.id, "tester"));
+    expect((await run(repo.listRelations(parent.value.id))).length).toBe(0);
+  });
+});
+
+describe("Inbox", () => {
+  it("lists, marks read, marks all read, and deletes inbox items", async () => {
+    const { repo } = freshRepo();
+    const project = await run(repo.createProject({ key: "INB", name: "Inbox" }, "tester"));
+
+    const first = await run(
+      repo.createInboxItem(
+        {
+          projectId: project.value.id,
+          kind: "ci_failed",
+          title: "CI failed",
+          body: "Check failed",
+          entityType: "pr",
+          entityId: "pr-1",
+        },
+        "tester",
+      ),
+    );
+
+    await run(
+      repo.createInboxItem(
+        {
+          projectId: project.value.id,
+          kind: "comment",
+          title: "New comment",
+          entityType: "issue",
+          entityId: "issue-1",
+        },
+        "tester",
+      ),
+    );
+
+    const all = await run(repo.listInbox({ projectId: project.value.id }));
+    const unread = await run(repo.listInbox({ projectId: project.value.id, unreadOnly: true }));
+
+    expect(all.length).toBe(2);
+    expect(unread.length).toBe(2);
+
+    const read = await run(repo.markInboxRead(first.value.id, "tester"));
+
+    expect(read.value.readAt).not.toBeNull();
+    expect(
+      (await run(repo.listInbox({ projectId: project.value.id, unreadOnly: true }))).length,
+    ).toBe(1);
+
+    const readAll = await run(repo.markAllInboxRead(project.value.id, "tester"));
+
+    expect(readAll.value).toBe(1);
+    expect(
+      (await run(repo.listInbox({ projectId: project.value.id, unreadOnly: true }))).length,
+    ).toBe(0);
+
+    await run(repo.deleteInboxItem(first.value.id, "tester"));
+    expect((await run(repo.listInbox({ projectId: project.value.id }))).length).toBe(1);
+  });
+});
+
+describe("Workspace search", () => {
+  it("indexes issues, comments, and documents and searches with FTS5", async () => {
+    const { repo } = freshRepo();
+    const project = await run(repo.createProject({ key: "SRCH", name: "Search" }, "tester"));
+
+    const issue = await run(
+      repo.createIssue(
+        {
+          projectId: project.value.id,
+          title: "Fix login timeout",
+          bodyMd: "Users cannot login when session expires",
+        },
+        "tester",
+      ),
+    );
+
+    await run(
+      repo.createDocument(
+        {
+          projectId: project.value.id,
+          title: "Login guide",
+          bodyMd: "How to debug login issues",
+        },
+        "tester",
+      ),
+    );
+    await run(
+      repo.addComment({ issueId: issue.value.id, bodyMd: "Login regression noted" }, "tester"),
+    );
+
+    const hits: SearchHit[] = await run(repo.searchWorkspace("login", project.value.id, 20));
+    const types = new Set(hits.map((hit) => hit.entityType));
+
+    expect(hits.length).toBeGreaterThanOrEqual(3);
+    expect(types.has("issue")).toBe(true);
+    expect(types.has("comment")).toBe(true);
+    expect(types.has("document")).toBe(true);
+
+    const issueHit = hits.find((hit) => hit.entityType === "issue");
+
+    expect(issueHit?.identifier).toBe(issue.value.identifier);
+
+    const special = await run(repo.searchWorkspace("C++ (beta)!", project.value.id));
+
+    expect(Array.isArray(special)).toBe(true);
+
+    const empty = await run(repo.searchWorkspace("   ", project.value.id));
+
+    expect(empty).toEqual([]);
+  });
+
+  it("removes deleted entities and updates changed titles in the index", async () => {
+    const { repo } = freshRepo();
+    const project = await run(repo.createProject({ key: "IDX", name: "Index" }, "tester"));
+
+    const issue = await run(
+      repo.createIssue(
+        { projectId: project.value.id, title: "Original zebra", bodyMd: "zebra body" },
+        "tester",
+      ),
+    );
+
+    const updated = await run(
+      repo.updateIssue(
+        issue.value.id,
+        { title: "Renamed quokka", bodyMd: "quokka body" },
+        "tester",
+      ),
+    );
+
+    expect(updated.value.title).toBe("Renamed quokka");
+    expect((await run(repo.searchWorkspace("zebra", project.value.id))).length).toBe(0);
+    expect((await run(repo.searchWorkspace("quokka", project.value.id))).length).toBe(1);
+
+    await run(repo.deleteIssue(issue.value.id, "tester"));
+    expect((await run(repo.searchWorkspace("quokka", project.value.id))).length).toBe(0);
+  });
+});
+
+describe("GitHub webhook inbox notifications", () => {
+  it("creates inbox items for comments, CI failures, and PR reviews", async () => {
+    const { repo } = freshRepo();
+
+    const project = await run(
+      repo.createProject({ key: "WH", name: "Webhook Project", githubRepo: "acme/app" }, "tester"),
+    );
+
+    const issue = await run(
+      repo.createIssue(
+        {
+          projectId: project.value.id,
+          title: "Webhook issue",
+          githubIssueNumber: 5,
+          githubSyncEnabled: false,
+        },
+        "tester",
+      ),
+    );
+
+    const pr = {
+      number: 9,
+      title: "Test PR",
+      body: "PR body",
+      state: "open",
+      draft: false,
+      head: { ref: "feature", sha: "abc123" },
+      base: { ref: "main" },
+      user: { login: "octocat" },
+    };
+
+    const repository = { full_name: "acme/app" };
+
+    const issueComment = await run(
+      processGitHubWebhook(
+        repo,
+        "issue_comment",
+        JSON.stringify({
+          action: "created",
+          issue: { number: 5, title: "Webhook issue", state: "open" },
+          comment: { id: 101, body: "Please check this", user: { login: "reviewer" } },
+          repository,
+        }),
+      ),
+    );
+
+    expect(issueComment.handled).toBe(true);
+
+    const checkRun = await run(
+      processGitHubWebhook(
+        repo,
+        "check_run",
+        JSON.stringify({
+          action: "completed",
+          check_run: {
+            name: "unit-tests",
+            status: "completed",
+            conclusion: "failure",
+            head_sha: "abc123",
+          },
+          repository,
+        }),
+      ),
+    );
+
+    expect(checkRun.handled).toBe(true);
+
+    const reviewRequested = await run(
+      processGitHubWebhook(
+        repo,
+        "pull_request",
+        JSON.stringify({
+          action: "review_requested",
+          pull_request: pr,
+          repository,
+        }),
+      ),
+    );
+
+    expect(reviewRequested.handled).toBe(true);
+
+    const reviewSubmitted = await run(
+      processGitHubWebhook(
+        repo,
+        "pull_request_review",
+        JSON.stringify({
+          action: "submitted",
+          review: { state: "approved", body: "Looks good", user: { login: "reviewer" } },
+          pull_request: pr,
+          repository,
+        }),
+      ),
+    );
+
+    expect(reviewSubmitted.handled).toBe(true);
+
+    const reviewComment = await run(
+      processGitHubWebhook(
+        repo,
+        "pull_request_review_comment",
+        JSON.stringify({
+          action: "created",
+          comment: { id: 202, body: "Nit here", user: { login: "reviewer" } },
+          pull_request: pr,
+          repository,
+        }),
+      ),
+    );
+
+    expect(reviewComment.handled).toBe(true);
+
+    const inbox = await run(repo.listInbox({ projectId: project.value.id }));
+    const kinds = new Set(inbox.map((item) => item.kind));
+
+    expect(inbox.length).toBe(5);
+    expect(kinds.has("comment")).toBe(true);
+    expect(kinds.has("ci_failed")).toBe(true);
+    expect(kinds.has("pr_review_requested")).toBe(true);
+
+    const commentItem = inbox.find((item) => item.kind === "comment");
+    const ciItem = inbox.find((item) => item.kind === "ci_failed");
+
+    expect(commentItem).toBeDefined();
+    expect(ciItem?.title).toContain("CI failed");
+    expect(issue.value.projectId).toBe(project.value.id);
   });
 });

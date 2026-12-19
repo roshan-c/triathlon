@@ -18,8 +18,8 @@ use triathlon_core::state::{AppState, DocMode, View};
 #[cfg(target_arch = "wasm32")]
 use triathlon_core::state::AuthState;
 use triathlon_core::theme::{
-    self, ICON_BACK, ICON_CHECK, ICON_DOCS, ICON_EXTERNAL, ICON_GLOBE, ICON_ISSUES, ICON_PLUS,
-    ICON_PRS, ICON_REFRESH, ICON_SETTINGS,
+    self, ICON_BACK, ICON_CHECK, ICON_DOCS, ICON_EXTERNAL, ICON_GLOBE, ICON_INBOX, ICON_ISSUES,
+    ICON_PLUS, ICON_PRS, ICON_REFRESH, ICON_SETTINGS,
 };
 
 #[cfg(target_os = "macos")]
@@ -38,6 +38,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let main_pane = match s.view {
         View::Issues => issues_view(s, &k),
+        View::Inbox => inbox_view(s, &k),
         View::Documents => documents_view(s, &k),
         View::Prs => prs_view(s, &k),
         View::Settings => settings_view(s, &k),
@@ -119,6 +120,16 @@ fn sidebar_view(s: &AppState, k: &Kit) -> El {
                 })
                 .build(k)
                 .key("sb-issues"),
+        )
+        .header(
+            SidebarRow::new("Inbox")
+                .icon(&ICON_INBOX)
+                .detail(s.unread_inbox_count().to_string())
+                .height(30.0)
+                .selected(s.view == View::Inbox)
+                .on_select(|s: &mut AppState, _| s.set_view(View::Inbox))
+                .build(k)
+                .key("sb-inbox"),
         )
         .header(
             SidebarRow::new("Documents")
@@ -208,6 +219,7 @@ fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
                 "Issues".to_owned()
             }
         }
+        View::Inbox => "Inbox".to_owned(),
         View::Documents => {
             if let Some(id) = &s.selected_doc_id {
                 s.documents
@@ -408,6 +420,141 @@ fn error_banner(s: &AppState, k: &Kit) -> Option<El> {
                     .build(k),
             ),
     )
+}
+
+fn inbox_view(s: &AppState, k: &Kit) -> El {
+    let mut root = col().w_full().h_full().fill(k.c.bg_base);
+    if let Some(banner) = error_banner(s, k) {
+        root = root.child(banner);
+    }
+
+    let unread = s.unread_inbox_count();
+    let header = row()
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(8.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(
+            col()
+                .gap(2.0)
+                .child(text("Notifications").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text(format!("{unread} unread"))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        )
+        .child(
+            Button::new("Mark all read")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.mark_all_inbox_read())
+                .build(k)
+                .key("inbox-mark-all"),
+        );
+
+    let mut list = col()
+        .key("inbox-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .shrink()
+        .scroll(ScrollSpec { stick_bottom: false });
+
+    if s.inbox.is_empty() {
+        list = list.child(
+            col()
+                .key("inbox-empty")
+                .w_full()
+                .py(64.0)
+                .center()
+                .gap(6.0)
+                .child(text("Inbox zero").font(k.ty.ui_medium).color(k.c.text_muted))
+                .child(
+                    text("Mentions, review requests, and updates appear here.")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+        );
+    } else {
+        for item in &s.inbox {
+            let read = item.read_at.is_some();
+            let item_open = item.clone();
+            let id_read = item.id.clone();
+            let id_dismiss = item.id.clone();
+            let kind_label = match item.kind.as_str() {
+                "review_requested" => "REVIEW".to_owned(),
+                other => other.replace('_', " ").to_uppercase(),
+            };
+            let mut entry = row()
+                .key(format!("inbox-{}", item.id))
+                .w_full()
+                .min_w(0.0)
+                .min_h(58.0)
+                .px(16.0)
+                .py(8.0)
+                .gap(10.0)
+                .items_center()
+                .fill(if read { k.c.bg_base } else { k.c.layer_01 })
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+                .on_press(move |s: &mut AppState| s.open_inbox_item(&item_open));
+            if !read {
+                entry = entry.child(
+                    el().key(format!("inbox-dot-{}", item.id))
+                        .size(7.0, 7.0)
+                        .radius(4.0)
+                        .fill(theme::status_color("in_review")),
+                );
+            }
+            entry = entry
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(format!("{kind_label} · {}", item.entity_type.to_uppercase()))
+                                .font(k.ty.small.mono())
+                                .color(k.c.text_faint),
+                        )
+                        .child(
+                            text(item.title.clone())
+                                .font(if read { k.ty.ui } else { k.ty.ui_medium })
+                                .color(k.c.text_base)
+                                .wrap(),
+                        )
+                        .child(
+                            text(item.body.clone())
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    Button::new("Read")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.mark_inbox_read(id_read.clone()))
+                        .build(k)
+                        .key(format!("inbox-read-{}", item.id)),
+                )
+                .child(
+                    Button::new("Dismiss")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| s.dismiss_inbox_item(id_dismiss.clone()))
+                        .build(k)
+                        .key(format!("inbox-dismiss-{}", item.id)),
+                );
+            list = list.child(entry);
+        }
+    }
+
+    root.child(header).child(list)
 }
 
 fn issues_view(s: &AppState, k: &Kit) -> El {

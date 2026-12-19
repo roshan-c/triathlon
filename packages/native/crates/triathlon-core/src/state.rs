@@ -23,12 +23,15 @@ use rune_kit::shell::PaneState;
 use crate::api::{ApiClient, load_cache, load_config, save_config};
 use crate::models::{
     ApiTokenInfo, AuthMeResponse, CreateDocumentInput, CreateIssueInput, CreateProjectInput,
-    CreateTokenResponse, Document, GitHubAppInfoResponse, GitHubSyncBackfillResponse, Issue,
-    IssueComment, IssueDetailResponse, PRIORITIES, PrDetailResponse, PrInlineCommentInput, Project,
-    PullRequest, STATUSES, SyncResponse, UpdateDocumentInput, UpdateIssueInput,
+    CreateTokenResponse, Cycle, Document, GitHubAppInfoResponse, GitHubSyncBackfillResponse,
+    InboxItem, Issue, IssueComment, IssueDetailResponse, IssueRelation, PRIORITIES,
+    PrDetailResponse, PrInlineCommentInput, Project, PullRequest, STATUSES, SearchHit,
+    SyncResponse, UpdateDocumentInput, UpdateIssueInput,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::models::UserConfig;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::offline::{QueuedMutation, is_offline_error, load_outbox, save_outbox};
 #[cfg(target_arch = "wasm32")]
 use crate::web_api::{
     WebClient, connect_web_ws, web_hide_doc_overlay, web_navigate, web_show_doc_overlay,
@@ -47,6 +50,7 @@ pub enum AuthState {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
     Issues,
+    Inbox,
     Documents,
     Prs,
     Settings,
@@ -103,6 +107,15 @@ pub enum ApiEvent {
     PrReviewed(String, String, Result<(), String>),
     PrMerged(String, Result<(), String>),
     PrChecksRerun(Result<(), String>),
+    SearchLoaded(Result<Vec<SearchHit>, String>),
+    InboxRead(String, Result<(), String>),
+    InboxAllRead(Result<(), String>),
+    InboxDeleted(String, Result<(), String>),
+    SubIssueCreated(Result<Issue, String>),
+    #[cfg(not(target_arch = "wasm32"))]
+    OfflineQueued(QueuedMutation, String),
+    #[cfg(not(target_arch = "wasm32"))]
+    OutboxFlushed(usize, Vec<QueuedMutation>),
 }
 
 pub struct AppState {
@@ -134,11 +147,24 @@ pub struct AppState {
     pub issues: Vec<Issue>,
     pub documents: Vec<Document>,
     pub pull_requests: Vec<PullRequest>,
+    pub cycles: Vec<Cycle>,
+    pub relations: Vec<IssueRelation>,
+    pub inbox: Vec<InboxItem>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub outbox: Vec<QueuedMutation>,
+    #[cfg(not(target_arch = "wasm32"))]
+    outbox_flushing: bool,
     pub active_project_id: Option<String>,
 
     // Command palette (Cmd+K / Ctrl+K)
     pub palette_open: bool,
     pub palette_query: TextEdit,
+
+    // Quick Jump (local + server FTS5 search)
+    pub quick_jump_open: bool,
+    pub quick_jump_query: TextEdit,
+    pub search_results: Vec<SearchHit>,
+    pub searching: bool,
 
     // Issues view state + keyboard triage
     pub status_filter: Option<String>,
@@ -214,6 +240,9 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         let auth_state = AuthState::Checking;
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let initial_outbox = load_outbox();
+
         #[allow(unused_mut)]
         let mut state = Self {
             sidebar: PaneState::new(224.0).range(176.0, 320.0),
@@ -238,9 +267,20 @@ impl AppState {
             issues: Vec::new(),
             documents: Vec::new(),
             pull_requests: Vec::new(),
+            cycles: Vec::new(),
+            relations: Vec::new(),
+            inbox: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            outbox: initial_outbox,
+            #[cfg(not(target_arch = "wasm32"))]
+            outbox_flushing: false,
             active_project_id: None,
             palette_open: false,
             palette_query: TextEdit::new(""),
+            quick_jump_open: false,
+            quick_jump_query: TextEdit::new(""),
+            search_results: Vec::new(),
+            searching: false,
             status_filter: None,
             search: TextEdit::new(""),
             focused_issue_idx: 0,
@@ -285,6 +325,9 @@ impl AppState {
             state.issues = cached.issues;
             state.documents = cached.documents;
             state.pull_requests = cached.pull_requests;
+            state.cycles = cached.cycles;
+            state.relations = cached.relations;
+            state.inbox = cached.inbox;
         }
         state
     }
@@ -328,6 +371,77 @@ impl AppState {
         thread::spawn(move || {
             let event = work(client);
             let _ = tx.send(event);
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_mutation<T, F, G>(&self, mutation: QueuedMutation, work: F, map: G)
+    where
+        T: 'static,
+        F: FnOnce(&ApiClient) -> Result<T, String> + Send + 'static,
+        G: FnOnce(Result<T, String>) -> ApiEvent + Send + 'static,
+    {
+        let client = self.client();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            let result = work(&client);
+            let event = match result {
+                Err(err) if is_offline_error(&err) => ApiEvent::OfflineQueued(mutation, err),
+                other => map(other),
+            };
+            let _ = tx.send(event);
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn outbox_len(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.outbox.len()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn flush_outbox(&mut self) {
+        if self.outbox.is_empty() || self.outbox_flushing || !self.has_credentials() {
+            return;
+        }
+        self.outbox_flushing = true;
+        let queue = self.outbox.clone();
+        let client = self.client();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            let mut flushed = 0usize;
+            let mut remaining = Vec::new();
+            let mut stopped = false;
+            for mutation in queue {
+                if stopped {
+                    remaining.push(mutation);
+                    continue;
+                }
+                match mutation.execute(&client) {
+                    Ok(()) => flushed += 1,
+                    Err(err) if is_offline_error(&err) => {
+                        stopped = true;
+                        remaining.push(mutation);
+                    }
+                    Err(_) => {
+                        // Permanent 4xx rejection: drop the mutation instead of wedging the queue.
+                    }
+                }
+            }
+            let _ = tx.send(ApiEvent::OutboxFlushed(flushed, remaining));
             if let Some(w) = waker {
                 w();
             }
@@ -549,10 +663,16 @@ impl AppState {
     pub fn delete_issue_by_id(&mut self, id: String) {
         self.status_message = Some("Deleting issue…".to_owned());
         #[cfg(not(target_arch = "wasm32"))]
-        self.spawn(move |client| {
-            let res = client.delete_issue(&id);
-            ApiEvent::IssueDeleted(id, res)
-        });
+        {
+            let id_call = id.clone();
+            let id_event = id.clone();
+            let mutation = QueuedMutation::DeleteIssue(id);
+            self.spawn_mutation(
+                mutation,
+                move |client| client.delete_issue(&id_call),
+                move |res| ApiEvent::IssueDeleted(id_event, res),
+            );
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let client = self.web_client();
@@ -632,7 +752,7 @@ impl AppState {
     }
 
     pub fn step_view(&mut self, delta: isize) -> bool {
-        let tabs = [View::Issues, View::Documents, View::Prs, View::Settings];
+        let tabs = [View::Issues, View::Inbox, View::Documents, View::Prs, View::Settings];
         let idx = tabs.iter().position(|v| *v == self.view).unwrap_or(0) as isize;
         let next = (idx + delta).clamp(0, (tabs.len() - 1) as isize) as usize;
         if tabs[next] == self.view {
@@ -659,7 +779,14 @@ impl AppState {
         };
         self.status_message = Some("Creating document…".to_owned());
         #[cfg(not(target_arch = "wasm32"))]
-        self.spawn(move |client| ApiEvent::DocumentCreated(client.create_document(&input)));
+        {
+            let mutation = QueuedMutation::CreateDocument(input.clone());
+            self.spawn_mutation(
+                mutation,
+                move |client| client.create_document(&input),
+                |res| ApiEvent::DocumentCreated(res),
+            );
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let client = self.web_client();
@@ -680,10 +807,16 @@ impl AppState {
         self.hide_doc_overlay();
         self.status_message = Some("Deleting document…".to_owned());
         #[cfg(not(target_arch = "wasm32"))]
-        self.spawn(move |client| {
-            let res = client.delete_document(&id);
-            ApiEvent::DocumentDeleted(id, res)
-        });
+        {
+            let id_call = id.clone();
+            let id_event = id.clone();
+            let mutation = QueuedMutation::DeleteDocument(id);
+            self.spawn_mutation(
+                mutation,
+                move |client| client.delete_document(&id_call),
+                move |res| ApiEvent::DocumentDeleted(id_event, res),
+            );
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let client = self.web_client();
@@ -753,6 +886,8 @@ impl AppState {
         }
         self.syncing = true;
         self.error = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.flush_outbox();
         #[cfg(not(target_arch = "wasm32"))]
         self.spawn(|client| ApiEvent::SyncLoaded(client.sync()));
         #[cfg(target_arch = "wasm32")]
@@ -841,6 +976,12 @@ impl AppState {
                 action: PaletteAction::SwitchView(View::Issues),
             },
             PaletteEntry {
+                key: "pal-inbox".into(),
+                label: "Go to Inbox".into(),
+                detail: format!("{} unread", self.unread_inbox_count()),
+                action: PaletteAction::SwitchView(View::Inbox),
+            },
+            PaletteEntry {
                 key: "pal-docs".into(),
                 label: "Go to Documents".into(),
                 detail: "View".into(),
@@ -914,6 +1055,9 @@ impl AppState {
                 }
                 if v == View::Prs {
                     self.selected_pr_id = None;
+                }
+                if v == View::Inbox {
+                    self.quick_jump_open = false;
                 }
             }
             PaletteAction::NewIssue => self.open_new_issue(),
@@ -1022,7 +1166,17 @@ impl AppState {
             ..Default::default()
         };
         #[cfg(not(target_arch = "wasm32"))]
-        self.spawn(move |client| ApiEvent::IssueUpdated(client.update_issue(&id, &input)));
+        {
+            let mutation = QueuedMutation::UpdateIssue {
+                id: id.clone(),
+                input: input.clone(),
+            };
+            self.spawn_mutation(
+                mutation,
+                move |client| client.update_issue(&id, &input),
+                |res| ApiEvent::IssueUpdated(res),
+            );
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let client = self.web_client();
@@ -1041,7 +1195,17 @@ impl AppState {
             ..Default::default()
         };
         #[cfg(not(target_arch = "wasm32"))]
-        self.spawn(move |client| ApiEvent::IssueUpdated(client.update_issue(&id, &input)));
+        {
+            let mutation = QueuedMutation::UpdateIssue {
+                id: id.clone(),
+                input: input.clone(),
+            };
+            self.spawn_mutation(
+                mutation,
+                move |client| client.update_issue(&id, &input),
+                |res| ApiEvent::IssueUpdated(res),
+            );
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let client = self.web_client();
@@ -1059,10 +1223,19 @@ impl AppState {
         }
         self.comment_draft = TextEdit::new("");
         #[cfg(not(target_arch = "wasm32"))]
-        self.spawn(move |client| {
-            let res = client.add_comment(&issue_id, &body);
-            ApiEvent::CommentAdded(issue_id, res)
-        });
+        {
+            let issue_call = issue_id.clone();
+            let issue_event = issue_id.clone();
+            let mutation = QueuedMutation::AddComment {
+                issue_id: issue_id.clone(),
+                body_md: body.clone(),
+            };
+            self.spawn_mutation(
+                mutation,
+                move |client| client.add_comment(&issue_call, &body),
+                move |res| ApiEvent::CommentAdded(issue_event, res),
+            );
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let client = self.web_client();
@@ -1110,11 +1283,20 @@ impl AppState {
             body_md: self.new_issue_body.text.clone(),
             status: self.new_issue_status.clone(),
             priority: self.new_issue_priority.clone(),
+            parent_id: None,
+            cycle_id: None,
         };
         self.new_issue_open = false;
         self.sync_doc_overlay();
         #[cfg(not(target_arch = "wasm32"))]
-        self.spawn(move |client| ApiEvent::IssueCreated(client.create_issue(&input)));
+        {
+            let mutation = QueuedMutation::CreateIssue(input.clone());
+            self.spawn_mutation(
+                mutation,
+                move |client| client.create_issue(&input),
+                |res| ApiEvent::IssueCreated(res),
+            );
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let client = self.web_client();
@@ -1402,6 +1584,9 @@ impl AppState {
                     self.issues.clear();
                     self.documents.clear();
                     self.pull_requests.clear();
+                    self.cycles.clear();
+                    self.relations.clear();
+                    self.inbox.clear();
                     self.tokens.clear();
                     self.selected_issue_id = None;
                     self.selected_doc_id = None;
@@ -1494,6 +1679,10 @@ impl AppState {
                 }
                 ApiEvent::WsStatus(connected) => {
                     self.ws_connected = connected;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if connected {
+                        self.flush_outbox();
+                    }
                 }
                 ApiEvent::WsDelta => {
                     if !self.syncing {
@@ -1507,6 +1696,9 @@ impl AppState {
                     self.issues = sync.issues;
                     self.documents = sync.documents;
                     self.pull_requests = sync.pull_requests;
+                    self.cycles = sync.cycles;
+                    self.relations = sync.relations;
+                    self.inbox = sync.inbox;
                     self.status_message = Some(format!(
                         "{} issues · {} docs · {} PRs",
                         self.issues.len(),
@@ -1639,6 +1831,61 @@ impl AppState {
                 ApiEvent::PrChecksRerun(Err(err)) => {
                     self.error = Some(err);
                 }
+                ApiEvent::SearchLoaded(Ok(hits)) => {
+                    self.searching = false;
+                    self.search_results = hits;
+                }
+                ApiEvent::SearchLoaded(Err(_)) => {
+                    self.searching = false;
+                    self.search_results.clear();
+                }
+                ApiEvent::InboxRead(_, Ok(())) => {}
+                ApiEvent::InboxRead(_, Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::InboxAllRead(Ok(())) => {}
+                ApiEvent::InboxAllRead(Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::InboxDeleted(_, Ok(())) => {}
+                ApiEvent::InboxDeleted(_, Err(err)) => {
+                    self.error = Some(err);
+                }
+                ApiEvent::SubIssueCreated(Ok(issue)) => {
+                    self.status_message = Some(format!("Created sub-issue {}", issue.identifier));
+                    if let Some(slot) = self.issues.iter_mut().find(|i| i.id == issue.id) {
+                        *slot = issue;
+                    } else {
+                        self.issues.insert(0, issue);
+                    }
+                }
+                ApiEvent::SubIssueCreated(Err(err)) => {
+                    self.error = Some(err);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                ApiEvent::OfflineQueued(mutation, _err) => {
+                    self.outbox.push(mutation);
+                    save_outbox(&self.outbox);
+                    self.status_message =
+                        Some(format!("Offline — {} change(s) queued", self.outbox.len()));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                ApiEvent::OutboxFlushed(flushed, remaining) => {
+                    self.outbox_flushing = false;
+                    self.outbox = remaining;
+                    save_outbox(&self.outbox);
+                    if flushed > 0 && self.outbox.is_empty() {
+                        self.status_message = Some(format!("Flushed {flushed} queued change(s)"));
+                    } else if flushed > 0 {
+                        self.status_message = Some(format!(
+                            "Flushed {flushed} queued change(s) — {} remaining",
+                            self.outbox.len()
+                        ));
+                    } else if !self.outbox.is_empty() {
+                        self.status_message =
+                            Some(format!("Offline — {} change(s) queued", self.outbox.len()));
+                    }
+                }
         }
     }
 
@@ -1694,12 +1941,330 @@ impl AppState {
             .collect()
     }
 
+    pub fn unread_inbox_count(&self) -> usize {
+        self.inbox.iter().filter(|item| item.read_at.is_none()).count()
+    }
+
+    pub fn mark_inbox_read(&mut self, id: impl AsRef<str>) {
+        let id = id.as_ref().to_owned();
+        if let Some(item) = self.inbox.iter_mut().find(|item| item.id == id)
+            && item.read_at.is_none()
+        {
+            item.read_at = Some("now".to_owned());
+        }
+        if !self.has_credentials() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let id = id.clone();
+            self.spawn(move |client| {
+                let res = client.mark_inbox_read(&id);
+                ApiEvent::InboxRead(id, res)
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            let id = id.clone();
+            self.spawn_web(async move {
+                let res = client.mark_inbox_read(&id).await;
+                ApiEvent::InboxRead(id, res)
+            });
+        }
+    }
+
+    pub fn mark_all_inbox_read(&mut self) {
+        for item in &mut self.inbox {
+            if item.read_at.is_none() {
+                item.read_at = Some("now".to_owned());
+            }
+        }
+        if !self.has_credentials() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(|client| ApiEvent::InboxAllRead(client.mark_all_inbox_read()));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::InboxAllRead(client.mark_all_inbox_read().await) });
+        }
+    }
+
+    pub fn dismiss_inbox_item(&mut self, id: impl AsRef<str>) {
+        let id = id.as_ref().to_owned();
+        self.inbox.retain(|item| item.id != id);
+        if !self.has_credentials() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let id = id.clone();
+            self.spawn(move |client| {
+                let res = client.delete_inbox_item(&id);
+                ApiEvent::InboxDeleted(id, res)
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            let id = id.clone();
+            self.spawn_web(async move {
+                let res = client.delete_inbox_item(&id).await;
+                ApiEvent::InboxDeleted(id, res)
+            });
+        }
+    }
+
+    pub fn open_inbox_item(&mut self, item: &InboxItem) {
+        let id = item.id.clone();
+        let entity_type = item.entity_type.to_ascii_lowercase();
+        let entity_id = item.entity_id.clone();
+        self.mark_inbox_read(id);
+        match entity_type.as_str() {
+            "issue" => {
+                self.set_view(View::Issues);
+                self.open_issue(entity_id);
+            }
+            "document" | "doc" => {
+                self.set_view(View::Documents);
+                self.open_document(entity_id);
+            }
+            "pull_request" | "pullrequest" | "pr" => {
+                self.set_view(View::Prs);
+                self.open_pr(entity_id);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cycle_name(&self, id: &str) -> Option<String> {
+        self.cycles
+            .iter()
+            .find(|cycle| cycle.id == id)
+            .map(|cycle| cycle.name.clone())
+    }
+
+    pub fn cycle_issue_cycle_by_id(&mut self, id: impl AsRef<str>) {
+        let id = id.as_ref().to_owned();
+        let Some(issue) = self.issues.iter().find(|issue| issue.id == id).cloned() else {
+            return;
+        };
+        let mut cycles: Vec<Cycle> = self
+            .cycles
+            .iter()
+            .filter(|cycle| cycle.project_id == issue.project_id)
+            .cloned()
+            .collect();
+        cycles.sort_by_key(|cycle| cycle.number);
+        if cycles.is_empty() {
+            self.status_message = Some("No cycles in this project".to_owned());
+            return;
+        }
+        let next_idx = match issue
+            .cycle_id
+            .as_deref()
+            .and_then(|cid| cycles.iter().position(|cycle| cycle.id == cid))
+        {
+            Some(pos) => (pos + 1) % cycles.len(),
+            None => 0,
+        };
+        let next_id = cycles[next_idx].id.clone();
+        self.update_issue_cycle(id, Some(next_id));
+    }
+
+    pub fn update_issue_cycle(&mut self, id: String, cycle_id: Option<String>) {
+        let rev = self.issues.iter().find(|issue| issue.id == id).map(|issue| issue.revision);
+        if let Some(issue) = self.issues.iter_mut().find(|issue| issue.id == id) {
+            issue.cycle_id = cycle_id.clone();
+        }
+        let input = UpdateIssueInput {
+            cycle_id,
+            revision: rev,
+            ..Default::default()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mutation = QueuedMutation::UpdateIssue {
+                id: id.clone(),
+                input: input.clone(),
+            };
+            self.spawn_mutation(
+                mutation,
+                move |client| client.update_issue(&id, &input),
+                |res| ApiEvent::IssueUpdated(res),
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::IssueUpdated(client.update_issue(&id, &input).await) });
+        }
+    }
+
+    pub fn sub_issues(&self, parent_id: &str) -> Vec<&Issue> {
+        self.issues
+            .iter()
+            .filter(|issue| issue.parent_id.as_deref() == Some(parent_id))
+            .collect()
+    }
+
+    pub fn create_sub_issue(&mut self, parent_id: impl AsRef<str>, title: impl AsRef<str>) {
+        let parent_id = parent_id.as_ref().to_owned();
+        let title = title.as_ref().trim().to_owned();
+        if title.is_empty() {
+            self.error = Some("Sub-issue title is required.".to_owned());
+            return;
+        }
+        let Some(parent) = self
+            .issues
+            .iter()
+            .find(|issue| issue.id == parent_id)
+            .cloned()
+        else {
+            self.error = Some("Parent issue not found.".to_owned());
+            return;
+        };
+        let project_id = parent.project_id.clone();
+        let number = self
+            .issues
+            .iter()
+            .filter(|issue| issue.project_id == project_id)
+            .map(|issue| issue.number)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let prefix = parent
+            .identifier
+            .split('-')
+            .next()
+            .unwrap_or("ISS")
+            .to_owned();
+        let identifier = format!("{prefix}-{number}");
+        #[cfg(target_arch = "wasm32")]
+        let _ = &identifier;
+        let input = CreateIssueInput {
+            project_id: project_id.clone(),
+            title: title.clone(),
+            body_md: String::new(),
+            status: "todo".to_owned(),
+            priority: "medium".to_owned(),
+            parent_id: Some(parent_id.clone()),
+            cycle_id: parent.cycle_id.clone(),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.has_credentials() {
+                let mutation = QueuedMutation::CreateIssue(input.clone());
+                self.spawn_mutation(
+                    mutation,
+                    move |client| client.create_issue(&input),
+                    |res| ApiEvent::SubIssueCreated(res),
+                );
+            } else {
+                let temp_id = format!("local-sub-{number}");
+                self.issues.insert(
+                    0,
+                    Issue {
+                        id: temp_id,
+                        project_id,
+                        number,
+                        identifier: identifier.clone(),
+                        title,
+                        body_md: String::new(),
+                        status: "todo".to_owned(),
+                        priority: "medium".to_owned(),
+                        labels: Vec::new(),
+                        github_issue_number: None,
+                        github_sync_enabled: false,
+                        parent_id: Some(parent_id.clone()),
+                        cycle_id: parent.cycle_id.clone(),
+                        revision: 1,
+                        created_at: "now".to_owned(),
+                        updated_at: "now".to_owned(),
+                    },
+                );
+                self.status_message = Some(format!("Created sub-issue {identifier}"));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move { ApiEvent::SubIssueCreated(client.create_issue(&input).await) });
+        }
+    }
+
+    pub fn open_quick_jump(&mut self) {
+        self.quick_jump_query = TextEdit::new("");
+        self.quick_jump_query.focused = true;
+        self.search_results.clear();
+        self.searching = false;
+        self.quick_jump_open = true;
+    }
+
+    pub fn close_quick_jump(&mut self) {
+        self.quick_jump_open = false;
+        self.quick_jump_query.focused = false;
+        self.searching = false;
+    }
+
+    pub fn run_workspace_search(&mut self) {
+        let query = self.quick_jump_query.text.trim().to_owned();
+        if query.is_empty() || !self.has_credentials() {
+            self.search_results.clear();
+            self.searching = false;
+            return;
+        }
+        self.searching = true;
+        let project_id = self.active_project_id.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn(move |client| {
+            let res = client.search_workspace(&query, project_id.as_deref());
+            ApiEvent::SearchLoaded(res)
+        });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.web_client();
+            self.spawn_web(async move {
+                let res = client.search_workspace(&query, project_id.as_deref()).await;
+                ApiEvent::SearchLoaded(res)
+            });
+        }
+    }
+
+    pub fn open_search_hit(&mut self, hit: &SearchHit) {
+        let entity_type = hit.entity_type.to_ascii_lowercase();
+        let entity_id = hit.entity_id.clone();
+        self.close_quick_jump();
+        match entity_type.as_str() {
+            "issue" => {
+                self.set_view(View::Issues);
+                self.selected_issue_id = Some(entity_id.clone());
+                self.open_issue(entity_id);
+            }
+            "document" | "doc" => {
+                self.set_view(View::Documents);
+                self.open_document(entity_id);
+            }
+            "pull_request" | "pullrequest" | "pr" => {
+                self.set_view(View::Prs);
+                self.open_pr(entity_id);
+            }
+            _ => {}
+        }
+    }
+
     pub fn apply_demo_scene(&mut self) {
         self.view = View::Issues;
         self.auth_state = AuthState::Authenticated("octocat".to_owned());
         self.error = None;
         self.syncing = false;
         self.ws_connected = true;
+        self.quick_jump_open = false;
+        self.quick_jump_query = TextEdit::new("");
+        self.search_results.clear();
+        self.searching = false;
         self.projects = vec![Project {
             id: "proj-1".into(),
             key: "TRI".into(),
@@ -1709,6 +2274,30 @@ impl AppState {
             created_at: "2026-12-15T10:00:00Z".into(),
             updated_at: "2026-12-16T12:00:00Z".into(),
         }];
+        self.cycles = vec![
+            Cycle {
+                id: "cyc-1".into(),
+                project_id: "proj-1".into(),
+                number: 1,
+                name: "Sprint 24".into(),
+                starts_at: "2026-12-08T09:00:00Z".into(),
+                ends_at: "2026-12-22T09:00:00Z".into(),
+                status: "active".into(),
+                created_at: "2026-12-08T09:00:00Z".into(),
+                updated_at: "2026-12-08T09:00:00Z".into(),
+            },
+            Cycle {
+                id: "cyc-2".into(),
+                project_id: "proj-1".into(),
+                number: 2,
+                name: "Sprint 25".into(),
+                starts_at: "2026-12-22T09:00:00Z".into(),
+                ends_at: "2027-01-05T09:00:00Z".into(),
+                status: "upcoming".into(),
+                created_at: "2026-12-15T09:00:00Z".into(),
+                updated_at: "2026-12-15T09:00:00Z".into(),
+            },
+        ];
         self.issues = vec![
             Issue {
                 id: "iss-1".into(),
@@ -1722,6 +2311,8 @@ impl AppState {
                 labels: vec!["rune".into(), "native".into()],
                 github_issue_number: Some(12),
                 github_sync_enabled: true,
+                parent_id: None,
+                cycle_id: Some("cyc-1".into()),
                 revision: 2,
                 created_at: "2026-12-16T10:00:00Z".into(),
                 updated_at: "2026-12-16T17:00:00Z".into(),
@@ -1738,6 +2329,8 @@ impl AppState {
                 labels: vec!["docs".into(), "r2".into()],
                 github_issue_number: None,
                 github_sync_enabled: false,
+                parent_id: None,
+                cycle_id: Some("cyc-1".into()),
                 revision: 3,
                 created_at: "2026-12-16T11:00:00Z".into(),
                 updated_at: "2026-12-16T12:25:00Z".into(),
@@ -1754,9 +2347,98 @@ impl AppState {
                 labels: vec!["ux".into()],
                 github_issue_number: None,
                 github_sync_enabled: false,
+                parent_id: None,
+                cycle_id: None,
                 revision: 1,
                 created_at: "2026-12-16T11:30:00Z".into(),
                 updated_at: "2026-12-16T11:30:00Z".into(),
+            },
+            Issue {
+                id: "iss-4".into(),
+                project_id: "proj-1".into(),
+                number: 4,
+                identifier: "TRI-4".into(),
+                title: "Persist offline write queue to outbox.json".into(),
+                body_md: "Queue failed writes and replay them when the WebSocket reconnects.".into(),
+                status: "done".into(),
+                priority: "high".into(),
+                labels: vec!["offline".into()],
+                github_issue_number: None,
+                github_sync_enabled: false,
+                parent_id: Some("iss-1".into()),
+                cycle_id: Some("cyc-1".into()),
+                revision: 1,
+                created_at: "2026-12-16T13:00:00Z".into(),
+                updated_at: "2026-12-16T14:00:00Z".into(),
+            },
+            Issue {
+                id: "iss-5".into(),
+                project_id: "proj-1".into(),
+                number: 5,
+                identifier: "TRI-5".into(),
+                title: "Group issues by status on iPhone".into(),
+                body_md: "Use compact sticky-style headers with counts.".into(),
+                status: "in_progress".into(),
+                priority: "medium".into(),
+                labels: vec!["ios".into()],
+                github_issue_number: None,
+                github_sync_enabled: false,
+                parent_id: Some("iss-1".into()),
+                cycle_id: Some("cyc-1".into()),
+                revision: 1,
+                created_at: "2026-12-16T15:00:00Z".into(),
+                updated_at: "2026-12-16T16:00:00Z".into(),
+            },
+        ];
+        self.relations = vec![
+            IssueRelation {
+                id: "rel-1".into(),
+                source_issue_id: "iss-1".into(),
+                target_issue_id: "iss-3".into(),
+                kind: "blocks".into(),
+                created_at: "2026-12-16T15:10:00Z".into(),
+            },
+            IssueRelation {
+                id: "rel-2".into(),
+                source_issue_id: "iss-2".into(),
+                target_issue_id: "iss-5".into(),
+                kind: "blocks".into(),
+                created_at: "2026-12-16T15:20:00Z".into(),
+            },
+        ];
+        self.inbox = vec![
+            InboxItem {
+                id: "inb-1".into(),
+                project_id: "proj-1".into(),
+                kind: "mention".into(),
+                title: "TRI-1 · Unified Rune native workspace".into(),
+                body: "octocat mentioned you in a comment".into(),
+                entity_type: "issue".into(),
+                entity_id: "iss-1".into(),
+                read_at: None,
+                created_at: "2026-12-16T16:30:00Z".into(),
+            },
+            InboxItem {
+                id: "inb-2".into(),
+                project_id: "proj-1".into(),
+                kind: "review_requested".into(),
+                title: "#18 feat(docs): R2 HTML/MHTML viewer".into(),
+                body: "Review requested on pull request".into(),
+                entity_type: "pr".into(),
+                entity_id: "pr-1".into(),
+                read_at: None,
+                created_at: "2026-12-16T16:10:00Z".into(),
+            },
+            InboxItem {
+                id: "inb-3".into(),
+                project_id: "proj-1".into(),
+                kind: "updated".into(),
+                title: "Architecture updated".into(),
+                body: "A linked document changed in R2".into(),
+                entity_type: "document".into(),
+                entity_id: "doc-1".into(),
+                read_at: Some("2026-12-16T12:05:00Z".into()),
+                created_at: "2026-12-16T12:00:00Z".into(),
             },
         ];
         self.documents = vec![
@@ -1808,6 +2490,6 @@ impl AppState {
             linked_issue_ids: vec!["iss-2".into()],
             updated_at: "2026-12-16T12:26:00Z".into(),
         }];
-        self.status_message = Some("3 issues · 2 docs · 1 PR".to_owned());
+        self.status_message = Some("5 issues · 2 docs · 1 PR".to_owned());
     }
 }

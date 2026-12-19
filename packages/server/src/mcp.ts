@@ -1,6 +1,7 @@
 import { Effect, Schema } from "effect";
 
 import {
+  CycleStatus,
   DocumentFormat,
   IssuePriority,
   IssueStatus,
@@ -38,7 +39,7 @@ const McpToolArgsSchema = Schema.Struct({
   documentId: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(Schema.String),
   bodyMd: Schema.optionalKey(Schema.String),
-  status: Schema.optionalKey(IssueStatus),
+  status: Schema.optionalKey(Schema.Union([IssueStatus, CycleStatus])),
   priority: Schema.optionalKey(IssuePriority),
   labels: Schema.optionalKey(Schema.Array(Schema.String)),
   revision: Schema.optionalKey(Schema.Number),
@@ -48,7 +49,52 @@ const McpToolArgsSchema = Schema.Struct({
   parentId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   githubSyncEnabled: Schema.optionalKey(Schema.Boolean),
   state: Schema.optionalKey(PrState),
+  query: Schema.optionalKey(Schema.String),
+  q: Schema.optionalKey(Schema.String),
+  limit: Schema.optionalKey(Schema.Number),
+  name: Schema.optionalKey(Schema.String),
+  startsAt: Schema.optionalKey(Schema.String),
+  endsAt: Schema.optionalKey(Schema.String),
+  unreadOnly: Schema.optionalKey(Schema.Boolean),
 });
+
+const requireIssueStatus = (
+  value: IssueStatus | CycleStatus | undefined,
+): Effect.Effect<IssueStatus | undefined, ValidationError> => {
+  if (value === undefined) {
+    return Effect.succeed(undefined);
+  }
+
+  if (value === "upcoming" || value === "active" || value === "completed") {
+    return Effect.fail(
+      new ValidationError({
+        message: `Invalid issue status: ${value}`,
+        field: "status",
+      }),
+    );
+  }
+
+  return Effect.succeed(value);
+};
+
+const requireCycleStatus = (
+  value: IssueStatus | CycleStatus | undefined,
+): Effect.Effect<CycleStatus | undefined, ValidationError> => {
+  if (value === undefined) {
+    return Effect.succeed(undefined);
+  }
+
+  if (value === "upcoming" || value === "active" || value === "completed") {
+    return Effect.succeed(value);
+  }
+
+  return Effect.fail(
+    new ValidationError({
+      message: `Invalid cycle status: ${value}`,
+      field: "status",
+    }),
+  );
+};
 
 export type McpToolArgs = Schema.Schema.Type<typeof McpToolArgsSchema>;
 
@@ -314,6 +360,70 @@ export const mcpToolDefinitions: McpToolDefinition[] = [
       required: ["id"],
     },
   },
+  {
+    name: "search_workspace",
+    description: "Full-text search issues, comments, documents, and pull requests.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query" },
+        projectId: { type: "string", description: "Project ID or key" },
+        limit: { type: "number", description: "Maximum number of hits" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "list_cycles",
+    description: "List cycles/sprints, optionally filtered by projectId.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectId: { type: "string", description: "Project ID or key" },
+      },
+    },
+  },
+  {
+    name: "create_cycle",
+    description: "Create a new cycle in a project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectId: { type: "string", description: "Project ID or key" },
+        name: { type: "string", description: "Cycle name" },
+        startsAt: { type: "string", description: "Cycle start date (ISO 8601)" },
+        endsAt: { type: "string", description: "Cycle end date (ISO 8601)" },
+        status: {
+          type: "string",
+          description: "Cycle status",
+          enum: ["upcoming", "active", "completed"],
+        },
+      },
+      required: ["projectId", "name", "startsAt", "endsAt"],
+    },
+  },
+  {
+    name: "list_inbox",
+    description: "List inbox notifications, optionally filtered by project and unread state.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        projectId: { type: "string", description: "Project ID or key" },
+        unreadOnly: { type: "boolean", description: "Return only unread items" },
+      },
+    },
+  },
+  {
+    name: "mark_inbox_read",
+    description: "Mark an inbox notification as read.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Inbox item ID" },
+      },
+      required: ["id"],
+    },
+  },
 ];
 
 const toolNames = new Set<string>();
@@ -343,11 +453,15 @@ const executeTool = (name: string, args: McpToolArgs, repo: TriRepoService, acto
     switch (name) {
       case "list_projects":
         return yield* repo.listProjects();
-      case "list_issues":
+      case "list_issues": {
+        const status = yield* requireIssueStatus(args.status);
+
         return yield* repo.listIssues({
           projectId: args.projectId,
-          status: args.status,
+          status,
         });
+      }
+
       case "get_issue": {
         const id = yield* requireArg(args.id ?? args.identifier, "id");
 
@@ -357,13 +471,14 @@ const executeTool = (name: string, args: McpToolArgs, repo: TriRepoService, acto
       case "create_issue": {
         const projectId = yield* requireArg(args.projectId, "projectId");
         const title = yield* requireArg(args.title, "title");
+        const status = yield* requireIssueStatus(args.status);
 
         const result = yield* repo.createIssue(
           {
             projectId,
             title,
             bodyMd: args.bodyMd ?? "",
-            status: args.status,
+            status,
             priority: args.priority,
             labels: args.labels,
             githubSyncEnabled: args.githubSyncEnabled,
@@ -376,11 +491,12 @@ const executeTool = (name: string, args: McpToolArgs, repo: TriRepoService, acto
 
       case "update_issue": {
         const id = yield* requireArg(args.id ?? args.identifier, "id");
+        const status = yield* requireIssueStatus(args.status);
 
         const patch: UpdateIssueInput = {
           title: args.title,
           bodyMd: args.bodyMd,
-          status: args.status,
+          status,
           priority: args.priority,
           labels: args.labels,
           githubSyncEnabled: args.githubSyncEnabled,
@@ -472,6 +588,43 @@ const executeTool = (name: string, args: McpToolArgs, repo: TriRepoService, acto
         const id = yield* requireArg(args.id, "id");
 
         return yield* repo.getPullRequest(id, args.projectId);
+      }
+
+      case "search_workspace": {
+        const query = yield* requireArg(args.query ?? args.q, "query");
+
+        return yield* repo.searchWorkspace(query, args.projectId, args.limit);
+      }
+
+      case "list_cycles":
+        return yield* repo.listCycles({ projectId: args.projectId });
+
+      case "create_cycle": {
+        const projectId = yield* requireArg(args.projectId, "projectId");
+        const name = yield* requireArg(args.name, "name");
+        const startsAt = yield* requireArg(args.startsAt, "startsAt");
+        const endsAt = yield* requireArg(args.endsAt, "endsAt");
+        const status = yield* requireCycleStatus(args.status);
+
+        const result = yield* repo.createCycle(
+          { projectId, name, startsAt, endsAt, status },
+          actor,
+        );
+
+        return result.value;
+      }
+
+      case "list_inbox":
+        return yield* repo.listInbox({
+          projectId: args.projectId,
+          unreadOnly: args.unreadOnly,
+        });
+
+      case "mark_inbox_read": {
+        const id = yield* requireArg(args.id, "id");
+        const result = yield* repo.markInboxRead(id, actor);
+
+        return result.value;
       }
 
       default:

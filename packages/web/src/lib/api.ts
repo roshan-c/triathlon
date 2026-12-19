@@ -1,30 +1,49 @@
 import type {
   ApiTokenInfo,
   AuthMeResponse,
+  CreateCycleInput,
   CreateDocumentInput,
   CreateIssueInput,
+  CreateIssueRelationInput,
   CreateProjectInput,
   CreateTokenInput,
   CreateTokenResponse,
+  Cycle,
   Document,
   GitHubAppInfoResponse,
   GitHubSyncBackfillResponse,
+  InboxItem,
   Issue,
   IssueComment,
   IssueDetailResponse,
+  IssueRelation,
+  IssueRelationKind,
   LinkDocumentIssueInput,
   MergePrInput,
   PrDetailResponse,
   Project,
   PullRequest,
+  SearchHit,
   SubmitPrReviewInput,
   SyncResponse,
+  UpdateCycleInput,
   UpdateDocumentInput,
   UpdateIssueInput,
   UpdateProjectInput,
 } from "@triathlon/protocol";
 
 export type MergeMethod = MergePrInput["method"];
+
+export interface RolloverCycleResult {
+  readonly cycle: Cycle;
+  readonly nextCycle: Cycle;
+  readonly movedIssueCount: number;
+}
+
+export interface MarkAllInboxReadResult {
+  readonly ok: boolean;
+  readonly updated: number;
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -296,6 +315,121 @@ export async function createIssueComment(
   );
 
   return unwrapIssueComment(payload);
+}
+
+export async function listCycles(projectId?: string): Promise<Cycle[]> {
+  const params = new URLSearchParams();
+
+  if (projectId !== undefined) params.set("projectId", projectId);
+
+  const query = params.toString();
+  const path = query.length > 0 ? `/api/cycles?${query}` : "/api/cycles";
+
+  return requestJson<Cycle[]>(path, getInit());
+}
+
+export function createCycle(input: CreateCycleInput): Promise<Cycle> {
+  return requestJson<Cycle>("/api/cycles", jsonInit("POST", JSON.stringify(input)));
+}
+
+export function updateCycle(cycleId: string, patch: UpdateCycleInput): Promise<Cycle> {
+  return requestJson<Cycle>(
+    `/api/cycles/${encodeURIComponent(cycleId)}`,
+    jsonInit("PATCH", JSON.stringify(patch)),
+  );
+}
+
+export function deleteCycle(cycleId: string): Promise<void> {
+  return requestVoid(`/api/cycles/${encodeURIComponent(cycleId)}`, {
+    method: "DELETE",
+    headers: headersFor(false),
+  });
+}
+
+export function rolloverCycle(
+  cycleId: string,
+  nextCycleId?: string | null,
+): Promise<RolloverCycleResult> {
+  const body = nextCycleId !== undefined && nextCycleId !== null ? { nextCycleId } : {};
+
+  return requestJson<RolloverCycleResult>(
+    `/api/cycles/${encodeURIComponent(cycleId)}/rollover`,
+    jsonInit("POST", JSON.stringify(body)),
+  );
+}
+
+export function createIssueRelation(
+  sourceIssueId: string,
+  targetIssueId: string,
+  kind: IssueRelationKind = "relates_to",
+): Promise<IssueRelation> {
+  const input: CreateIssueRelationInput = { targetIssueId, kind };
+
+  return requestJson<IssueRelation>(
+    `/api/issues/${encodeURIComponent(sourceIssueId)}/relations`,
+    jsonInit("POST", JSON.stringify(input)),
+  );
+}
+
+export function deleteRelation(relationId: string): Promise<void> {
+  return requestVoid(`/api/relations/${encodeURIComponent(relationId)}`, {
+    method: "DELETE",
+    headers: headersFor(false),
+  });
+}
+
+export async function listInbox(projectId?: string, unreadOnly?: boolean): Promise<InboxItem[]> {
+  const params = new URLSearchParams();
+
+  if (projectId !== undefined) params.set("projectId", projectId);
+
+  if (unreadOnly === true) params.set("unreadOnly", "1");
+
+  const query = params.toString();
+  const path = query.length > 0 ? `/api/inbox?${query}` : "/api/inbox";
+
+  return requestJson<InboxItem[]>(path, getInit());
+}
+
+export function markInboxRead(inboxId: string): Promise<InboxItem> {
+  return requestJson<InboxItem>(
+    `/api/inbox/${encodeURIComponent(inboxId)}/read`,
+    jsonInit("POST", "{}"),
+  );
+}
+
+export function markAllInboxRead(projectId?: string): Promise<MarkAllInboxReadResult> {
+  const params = new URLSearchParams();
+
+  if (projectId !== undefined) params.set("projectId", projectId);
+
+  const query = params.toString();
+  const path = query.length > 0 ? `/api/inbox/read-all?${query}` : "/api/inbox/read-all";
+
+  return requestJson<MarkAllInboxReadResult>(path, jsonInit("POST", "{}"));
+}
+
+export function deleteInboxItem(inboxId: string): Promise<void> {
+  return requestVoid(`/api/inbox/${encodeURIComponent(inboxId)}`, {
+    method: "DELETE",
+    headers: headersFor(false),
+  });
+}
+
+export function searchWorkspace(
+  query: string,
+  projectId?: string,
+  limit?: number,
+): Promise<SearchHit[]> {
+  const params = new URLSearchParams();
+
+  params.set("q", query);
+
+  if (projectId !== undefined) params.set("projectId", projectId);
+
+  if (limit !== undefined) params.set("limit", String(limit));
+
+  return requestJson<SearchHit[]>(`/api/search?${params.toString()}`, getInit());
 }
 
 export async function listDocuments(): Promise<Document[]> {

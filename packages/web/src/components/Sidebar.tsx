@@ -1,7 +1,9 @@
 import {
+  CalendarRange,
   CircleDot,
   FileText,
   GitPullRequest,
+  Inbox,
   LogOut,
   Moon,
   Plus,
@@ -72,11 +74,19 @@ export function Sidebar({
 }: SidebarProps) {
   const state = useAppState();
   let openPrCount = 0;
+  let unreadInboxCount = 0;
 
   for (const pullRequest of state.pullRequests) {
     const sameProject = activeProjectId === null || pullRequest.projectId === activeProjectId;
 
     if (sameProject && pullRequest.state === "open") openPrCount += 1;
+  }
+
+  for (const item of state.inbox) {
+    const sameProject =
+      activeProjectId === null || item.projectId === null || item.projectId === activeProjectId;
+
+    if (sameProject && item.readAt === null) unreadInboxCount += 1;
   }
 
   const connectionMeta: Record<typeof state.connection, { label: string; dot: string }> = {
@@ -189,10 +199,23 @@ export function Sidebar({
 
         <nav className="flex flex-col gap-0.5">
           <NavButton
+            active={view === "inbox"}
+            onClick={() => onViewChange("inbox")}
+            icon={<Inbox size={15} />}
+            label="Inbox"
+            badge={unreadInboxCount > 0 ? unreadInboxCount : undefined}
+          />
+          <NavButton
             active={view === "issues"}
             onClick={() => onViewChange("issues")}
             icon={<CircleDot size={15} />}
             label="Issues"
+          />
+          <NavButton
+            active={view === "cycles"}
+            onClick={() => onViewChange("cycles")}
+            icon={<CalendarRange size={15} />}
+            label="Cycles"
           />
           <NavButton
             active={view === "prs"}

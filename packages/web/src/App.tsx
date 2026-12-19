@@ -1,9 +1,21 @@
-import { CircleAlert, CircleDot, FileText, GitPullRequest, Plus, Settings, X } from "lucide-react";
+import {
+  CalendarRange,
+  CircleAlert,
+  CircleDot,
+  FileText,
+  GitPullRequest,
+  Inbox,
+  Plus,
+  Settings,
+  X,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { Issue } from "@triathlon/protocol";
 import { AuthGate } from "./components/AuthGate";
 import { CommandPalette } from "./components/CommandPalette";
+import { CyclesView } from "./components/CyclesView";
 import { DocumentsView } from "./components/DocumentsView";
+import { InboxView } from "./components/InboxView";
 import { IssuesView } from "./components/IssuesView";
 import { NewIssueModal } from "./components/NewIssueModal";
 import { PrsView } from "./components/PrsView";
@@ -101,6 +113,15 @@ function Workspace() {
     setSelectedDocumentId(docId);
   }, []);
 
+  let unreadInboxCount = 0;
+
+  for (const item of state.inbox) {
+    const sameProject =
+      activeProjectId === null || item.projectId === null || item.projectId === activeProjectId;
+
+    if (sameProject && item.readAt === null) unreadInboxCount += 1;
+  }
+
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
@@ -158,7 +179,7 @@ function Workspace() {
               handleProjectChange(event.target.value === "all" ? null : event.target.value)
             }
             aria-label="Active project"
-            className="field h-8 w-[120px] text-[11.5px]"
+            className="field h-8 w-[104px] shrink-0 text-[11.5px]"
           >
             <option value="all">All projects</option>
             {state.projects.map((project) => (
@@ -172,16 +193,37 @@ function Workspace() {
 
           <button
             type="button"
+            onClick={() => handleViewChange("inbox")}
+            className={`btn btn-icon relative h-8 w-8 shrink-0 ${view === "inbox" ? "btn-secondary" : "btn-ghost"}`}
+            aria-label="Inbox"
+          >
+            <Inbox size={15} />
+            {unreadInboxCount > 0 && (
+              <span className="absolute -right-1 -top-1 min-w-[15px] rounded-full bg-accent px-1 text-center text-[9px] font-semibold leading-[15px] text-accent-fg">
+                {unreadInboxCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             onClick={() => handleViewChange("issues")}
-            className={`btn btn-icon h-8 w-8 ${view === "issues" ? "btn-secondary" : "btn-ghost"}`}
+            className={`btn btn-icon h-8 w-8 shrink-0 ${view === "issues" ? "btn-secondary" : "btn-ghost"}`}
             aria-label="Issues"
           >
             <CircleDot size={15} />
           </button>
           <button
             type="button"
+            onClick={() => handleViewChange("cycles")}
+            className={`btn btn-icon h-8 w-8 shrink-0 ${view === "cycles" ? "btn-secondary" : "btn-ghost"}`}
+            aria-label="Cycles"
+          >
+            <CalendarRange size={15} />
+          </button>
+          <button
+            type="button"
             onClick={() => handleViewChange("prs")}
-            className={`btn btn-icon h-8 w-8 ${view === "prs" ? "btn-secondary" : "btn-ghost"}`}
+            className={`btn btn-icon h-8 w-8 shrink-0 ${view === "prs" ? "btn-secondary" : "btn-ghost"}`}
             aria-label="Pull requests"
           >
             <GitPullRequest size={15} />
@@ -189,7 +231,7 @@ function Workspace() {
           <button
             type="button"
             onClick={() => handleViewChange("documents")}
-            className={`btn btn-icon h-8 w-8 ${view === "documents" ? "btn-secondary" : "btn-ghost"}`}
+            className={`btn btn-icon h-8 w-8 shrink-0 ${view === "documents" ? "btn-secondary" : "btn-ghost"}`}
             aria-label="Documents"
           >
             <FileText size={15} />
@@ -197,7 +239,7 @@ function Workspace() {
           <button
             type="button"
             onClick={() => handleViewChange("settings")}
-            className={`btn btn-icon h-8 w-8 ${view === "settings" ? "btn-secondary" : "btn-ghost"}`}
+            className={`btn btn-icon h-8 w-8 shrink-0 ${view === "settings" ? "btn-secondary" : "btn-ghost"}`}
             aria-label="Settings"
           >
             <Settings size={15} />
@@ -205,7 +247,7 @@ function Workspace() {
           <button
             type="button"
             onClick={openNewIssue}
-            className="btn btn-primary btn-icon h-8 w-8"
+            className="btn btn-primary btn-icon h-8 w-8 shrink-0"
             aria-label="New issue"
           >
             <Plus size={15} />
@@ -228,6 +270,19 @@ function Workspace() {
         )}
 
         <main className="min-h-0 flex-1 overflow-hidden">
+          {view === "inbox" && (
+            <InboxView
+              activeProjectId={activeProjectId}
+              onOpenIssue={openIssue}
+              onOpenPr={openPr}
+              onOpenDocument={openDocument}
+            />
+          )}
+
+          {view === "cycles" && (
+            <CyclesView activeProjectId={activeProjectId} onOpenIssue={openIssue} />
+          )}
+
           {view === "issues" && (
             <IssuesView
               activeProjectId={activeProjectId}

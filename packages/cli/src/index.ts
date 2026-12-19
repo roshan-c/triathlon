@@ -10,13 +10,17 @@ import {
   IssuePriority,
   IssueStatus,
   PrState,
+  type CreateCycleInput,
   type CreateIssueInput,
   type CreateProjectInput,
+  type Cycle,
   type Document,
+  type InboxItem,
   type Issue,
   type IssueDetailResponse,
   type Project,
   type PullRequest,
+  type SearchHit,
   type UpdateIssueInput,
 } from "@triathlon/protocol";
 
@@ -52,6 +56,11 @@ const VALUE_FLAGS = new Set([
   "--format",
   "--title",
   "--slug",
+  "--limit",
+  "--start",
+  "--end",
+  "--parent",
+  "--cycle",
 ]);
 
 const BOOLEAN_FLAGS = new Set(["--json", "--help", "-h", "--force", "--gh-sync"]);
@@ -66,10 +75,17 @@ Usage:
   tri sync [--force]
   tri projects
   tri ls [--status <status>] [--project <key>]
-  tri new "<title>" [-p <priority>] [-s <status>] [--gh-sync]
+  tri new "<title>" [-p <priority>] [-s <status>] [--parent <identifier-or-id>] [--cycle <cycleId>] [--gh-sync]
   tri show <identifier>
   tri mv <identifier> <status>
   tri comment <identifier> "<bodyMd>"
+  tri search <query> [--project <key>] [--limit <n>]
+  tri cycles [list] [--project <key>]
+  tri cycles create --name <name> --start <YYYY-MM-DD> --end <YYYY-MM-DD> [--project <key>]
+  tri cycles rollover <cycleId>
+  tri inbox [list] [--project <key>]
+  tri inbox read <id>
+  tri inbox read-all [--project <key>]
   tri docs ls
   tri docs show <slug>
   tri docs new "<title>"
@@ -280,6 +296,28 @@ function parseMetricsFormat(value: string): Effect.Effect<MetricsFormat, CliUsag
   }
 }
 
+function parsePositiveInteger(value: string, label: string): Effect.Effect<number, CliUsageError> {
+  const parsed = Number(value);
+
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    return Effect.fail(
+      new CliUsageError({ message: `Invalid ${label} "${value}". Expected a positive integer.` }),
+    );
+  }
+
+  return Effect.succeed(parsed);
+}
+
+function validateCycleDate(value: string, label: string): Effect.Effect<string, CliUsageError> {
+  if (Number.isNaN(Date.parse(value))) {
+    return Effect.fail(
+      new CliUsageError({ message: `Invalid ${label} "${value}". Expected YYYY-MM-DD.` }),
+    );
+  }
+
+  return Effect.succeed(value);
+}
+
 function printJson<A>(value: A): void {
   const text = JSON.stringify(value, null, 2);
 
@@ -348,6 +386,75 @@ function resolveProjectId(
       message: `Project not found: ${projectRef}`,
     });
   });
+}
+
+function entityTypeLabel(entityType: SearchHit["entityType"]): string {
+  switch (entityType) {
+    case "issue":
+      return "ISSUE";
+    case "comment":
+      return "COMMENT";
+    case "document":
+      return "DOC";
+    case "pr":
+      return "PR";
+  }
+}
+
+function formatSearchHit(hit: SearchHit): string {
+  const identifier = hit.identifier ?? "";
+  const identifierPrefix = identifier.length > 0 ? `${identifier} ` : "";
+  const snippet = hit.snippet.replaceAll(/\s+/gu, " ").trim();
+  const snippetSuffix = snippet.length > 0 ? ` — ${snippet}` : "";
+
+  return `[${entityTypeLabel(hit.entityType)}] ${identifierPrefix}${hit.title}${snippetSuffix}`;
+}
+
+function formatCycleTable(cycles: ReadonlyArray<Cycle>, issues: ReadonlyArray<Issue>): string {
+  const progressByCycle = new Map<string, { done: number; total: number }>();
+
+  for (const issue of issues) {
+    if (issue.cycleId === null) {
+      continue;
+    }
+
+    const existing = progressByCycle.get(issue.cycleId);
+    const next = existing ?? { done: 0, total: 0 };
+
+    next.total += 1;
+
+    if (issue.status === "done") {
+      next.done += 1;
+    }
+
+    progressByCycle.set(issue.cycleId, next);
+  }
+
+  const lines = ["NUMBER\tNAME\tSTATUS\tSTART\tEND\tDONE/TOTAL"];
+
+  for (const cycle of cycles) {
+    const progress = progressByCycle.get(cycle.id);
+    const done = progress?.done ?? 0;
+    const total = progress?.total ?? 0;
+
+    lines.push(
+      `${cycle.number}\t${cycle.name}\t${cycle.status}\t${cycle.startsAt}\t${cycle.endsAt}\t${done}/${total}`,
+    );
+  }
+
+  return lines.join("\n");
+}
+
+function formatInboxTable(items: ReadonlyArray<InboxItem>): string {
+  const lines = ["ID\tREAD\tKIND\tCREATED\tTITLE"];
+
+  for (const item of items) {
+    lines.push(
+      `${item.id}\t${item.readAt === null ? "unread" : "read"}\t${item.kind}\t${item.createdAt}\t${item.title}`,
+    );
+  }
+
+  return lines.join("\n");
 }
 
 function formatProjectTable(projects: ReadonlyArray<Project>): string {
@@ -572,11 +679,16 @@ function runNewCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, C
     const config = yield* requireProjectConfig(cwd);
     const client = yield* loadTriClient(cwd);
 
+    const parentRef = getOptionValue(tokens, ["--parent"]);
+    const cycleId = getOptionValue(tokens, ["--cycle"]);
+
     interface MutableCreateIssueInput {
       projectId: string;
       title: string;
       priority?: IssuePriority;
       status?: IssueStatus;
+      parentId?: string | null;
+      cycleId?: string | null;
       githubSyncEnabled?: boolean;
     }
 
@@ -588,6 +700,15 @@ function runNewCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, C
 
     if (status !== undefined) {
       draft.status = status;
+    }
+
+    if (parentRef !== undefined) {
+      const parentDetail = yield* client.getIssue(parentRef);
+      draft.parentId = parentDetail.issue.id;
+    }
+
+    if (cycleId !== undefined) {
+      draft.cycleId = cycleId;
     }
 
     if (tokens.flags.has("--gh-sync")) {
@@ -663,6 +784,210 @@ function runCommentCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<voi
     }
 
     printOutput(`Added comment ${comment.id} to ${detail.issue.identifier}`);
+  });
+}
+
+function runSearchCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, CliError> {
+  return Effect.gen(function* () {
+    const queryParts = tokens.positionals.slice(1);
+    const query = queryParts.join(" ");
+
+    if (query.trim().length === 0) {
+      return yield* new CliUsageError({ message: "Missing search query." });
+    }
+
+    const client = yield* loadTriClient(cwd);
+    const projectRef = getOptionValue(tokens, ["--project"]);
+    const projectId = yield* resolveProjectId(client, cwd, projectRef);
+    const limitValue = getOptionValue(tokens, ["--limit"]);
+
+    const limit =
+      limitValue === undefined ? undefined : yield* parsePositiveInteger(limitValue, "limit");
+
+    const hits = yield* client.search(query, projectId, limit);
+
+    if (tokens.json) {
+      printJson(hits);
+
+      return;
+    }
+
+    if (hits.length === 0) {
+      printOutput("No results.");
+
+      return;
+    }
+
+    const lines: string[] = [];
+
+    for (const hit of hits) {
+      lines.push(formatSearchHit(hit));
+    }
+
+    printOutput(lines.join("\n"));
+  });
+}
+
+function runCyclesListCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, CliError> {
+  return Effect.gen(function* () {
+    const client = yield* loadTriClient(cwd);
+    const projectRef = getOptionValue(tokens, ["--project"]);
+    const projectId = yield* resolveProjectId(client, cwd, projectRef);
+    const cycles = yield* client.listCycles(projectId);
+    const issues = yield* client.listIssues(projectId);
+
+    if (tokens.json) {
+      printJson(cycles);
+
+      return;
+    }
+
+    printOutput(formatCycleTable(cycles, issues));
+  });
+}
+
+function runCyclesCreateCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, CliError> {
+  return Effect.gen(function* () {
+    const name = yield* requireOption(tokens, ["--name"], "--name");
+    const startValue = yield* requireOption(tokens, ["--start"], "--start");
+    const endValue = yield* requireOption(tokens, ["--end"], "--end");
+    const startsAt = yield* validateCycleDate(startValue, "start date");
+    const endsAt = yield* validateCycleDate(endValue, "end date");
+    const client = yield* loadTriClient(cwd);
+    const projectRef = getOptionValue(tokens, ["--project"]);
+    const projectId = yield* resolveProjectId(client, cwd, projectRef);
+
+    if (projectId === undefined) {
+      return yield* new CliUsageError({
+        message: "No project configured. Run `tri init` or pass `--project <key>`.",
+      });
+    }
+
+    const input: CreateCycleInput = {
+      projectId,
+      name,
+      startsAt,
+      endsAt,
+    };
+
+    const cycle = yield* client.createCycle(input);
+
+    if (tokens.json) {
+      printJson(cycle);
+
+      return;
+    }
+
+    printOutput(`Created cycle ${cycle.number}: ${cycle.name} (${cycle.id})`);
+  });
+}
+
+function runCyclesRolloverCommand(
+  tokens: ParsedTokens,
+  cwd: string,
+): Effect.Effect<void, CliError> {
+  return Effect.gen(function* () {
+    const cycleId = yield* requirePositional(tokens, 2, "cycle id");
+    const client = yield* loadTriClient(cwd);
+    const result = yield* client.rolloverCycle(cycleId);
+
+    if (tokens.json) {
+      printJson(result);
+
+      return;
+    }
+
+    printOutput(
+      `Rolled over cycle ${result.cycle.name} -> ${result.nextCycle.name} (${result.movedIssueCount} issues moved)`,
+    );
+  });
+}
+
+function runCyclesCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, CliError> {
+  return Effect.gen(function* () {
+    const subcommand = tokens.positionals[1] ?? "list";
+
+    switch (subcommand) {
+      case "list":
+        return yield* runCyclesListCommand(tokens, cwd);
+      case "create":
+        return yield* runCyclesCreateCommand(tokens, cwd);
+      case "rollover":
+        return yield* runCyclesRolloverCommand(tokens, cwd);
+      default:
+        return yield* new CliUsageError({
+          message: `Unknown cycles subcommand: ${subcommand}. Expected list, create, or rollover.`,
+        });
+    }
+  });
+}
+
+function runInboxListCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, CliError> {
+  return Effect.gen(function* () {
+    const client = yield* loadTriClient(cwd);
+    const projectRef = getOptionValue(tokens, ["--project"]);
+    const projectId = yield* resolveProjectId(client, cwd, projectRef);
+    const items = yield* client.listInbox(projectId);
+
+    if (tokens.json) {
+      printJson(items);
+
+      return;
+    }
+
+    printOutput(formatInboxTable(items));
+  });
+}
+
+function runInboxReadCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, CliError> {
+  return Effect.gen(function* () {
+    const itemId = yield* requirePositional(tokens, 2, "inbox item id");
+    const client = yield* loadTriClient(cwd);
+    const item = yield* client.markInboxRead(itemId);
+
+    if (tokens.json) {
+      printJson(item);
+
+      return;
+    }
+
+    printOutput(`Marked inbox item ${item.id} as read`);
+  });
+}
+
+function runInboxReadAllCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, CliError> {
+  return Effect.gen(function* () {
+    const client = yield* loadTriClient(cwd);
+    const projectRef = getOptionValue(tokens, ["--project"]);
+    const projectId = yield* resolveProjectId(client, cwd, projectRef);
+    const result = yield* client.markAllInboxRead(projectId);
+
+    if (tokens.json) {
+      printJson(result);
+
+      return;
+    }
+
+    printOutput(`Marked ${result.updated} inbox items as read`);
+  });
+}
+
+function runInboxCommand(tokens: ParsedTokens, cwd: string): Effect.Effect<void, CliError> {
+  return Effect.gen(function* () {
+    const subcommand = tokens.positionals[1] ?? "list";
+
+    switch (subcommand) {
+      case "list":
+        return yield* runInboxListCommand(tokens, cwd);
+      case "read":
+        return yield* runInboxReadCommand(tokens, cwd);
+      case "read-all":
+        return yield* runInboxReadAllCommand(tokens, cwd);
+      default:
+        return yield* new CliUsageError({
+          message: `Unknown inbox subcommand: ${subcommand}. Expected list, read, or read-all.`,
+        });
+    }
   });
 }
 
@@ -942,6 +1267,12 @@ export function runCli(
         return yield* runMoveCommand(tokens, cwd);
       case "comment":
         return yield* runCommentCommand(tokens, cwd);
+      case "search":
+        return yield* runSearchCommand(tokens, cwd);
+      case "cycles":
+        return yield* runCyclesCommand(tokens, cwd);
+      case "inbox":
+        return yield* runInboxCommand(tokens, cwd);
       case "docs":
         return yield* runDocsCommand(tokens, cwd);
       case "prs":

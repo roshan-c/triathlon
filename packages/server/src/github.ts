@@ -1085,10 +1085,22 @@ const PullRequestReviewWebhookSchema = Schema.Struct({
 const CheckRunWebhookSchema = Schema.Struct({
   action: Schema.String,
   check_run: Schema.Struct({
+    name: Schema.optionalKey(Schema.String),
     status: Schema.optionalKey(Schema.String),
     conclusion: Schema.optionalKey(Schema.NullOr(Schema.String)),
     head_sha: Schema.String,
   }),
+  repository: GitHubRepositorySchema,
+});
+
+const PullRequestReviewCommentWebhookSchema = Schema.Struct({
+  action: Schema.String,
+  comment: Schema.Struct({
+    id: Schema.Number,
+    body: Schema.String,
+    user: GitHubUserSchema,
+  }),
+  pull_request: GitHubPullRequestSchema,
   repository: GitHubRepositorySchema,
 });
 
@@ -1107,6 +1119,7 @@ type GitHubWebhookSchema =
   | typeof IssueCommentWebhookSchema
   | typeof PullRequestWebhookSchema
   | typeof PullRequestReviewWebhookSchema
+  | typeof PullRequestReviewCommentWebhookSchema
   | typeof CheckRunWebhookSchema
   | typeof CheckSuiteWebhookSchema;
 
@@ -1324,6 +1337,20 @@ const handleIssueCommentWebhook = (
       payload.comment.id,
     );
 
+    if (payload.action === "created") {
+      yield* repo.createInboxItem(
+        {
+          projectId: project.id,
+          kind: "comment",
+          title: `New comment on ${issue.identifier}: ${issue.title}`,
+          body: payload.comment.body,
+          entityType: "issue",
+          entityId: issue.id,
+        },
+        "github",
+      );
+    }
+
     return true;
   });
 
@@ -1339,7 +1366,24 @@ const handlePullRequestWebhook = (
       return false;
     }
 
-    yield* repo.upsertPullRequest(prUpsertInput(project.id, payload.pull_request), "github");
+    const upserted = yield* repo.upsertPullRequest(
+      prUpsertInput(project.id, payload.pull_request),
+      "github",
+    );
+
+    if (payload.action === "review_requested") {
+      yield* repo.createInboxItem(
+        {
+          projectId: project.id,
+          kind: "pr_review_requested",
+          title: `Review requested on PR #${payload.pull_request.number}: ${payload.pull_request.title}`,
+          body: "",
+          entityType: "pr",
+          entityId: upserted.value.id,
+        },
+        "github",
+      );
+    }
 
     return true;
   });
@@ -1361,14 +1405,87 @@ const handlePullRequestReviewWebhook = (
       payload.pull_request.number,
     );
 
+    let prId: string;
+
     if (existing === null) {
-      yield* repo.upsertPullRequest(prUpsertInput(project.id, payload.pull_request), "github");
+      const upserted = yield* repo.upsertPullRequest(
+        prUpsertInput(project.id, payload.pull_request),
+        "github",
+      );
+
+      prId = upserted.value.id;
+    } else {
+      prId = existing.id;
     }
 
     yield* repo.updatePullRequestReviewState(
       project.id,
       payload.pull_request.number,
       reviewStateFromGitHub(payload.review.state),
+      "github",
+    );
+
+    if (payload.action === "submitted") {
+      yield* repo.createInboxItem(
+        {
+          projectId: project.id,
+          kind: "comment",
+          title: `Review submitted on PR #${payload.pull_request.number}: ${payload.pull_request.title}`,
+          body: payload.review.body ?? "",
+          entityType: "pr",
+          entityId: prId,
+        },
+        "github",
+      );
+    }
+
+    return true;
+  });
+
+const handlePullRequestReviewCommentWebhook = (
+  repo: TriRepoService,
+  payloadText: string,
+): Effect.Effect<boolean, RepoError> =>
+  Effect.gen(function* () {
+    const payload = yield* decodeWebhookPayload(PullRequestReviewCommentWebhookSchema, payloadText);
+
+    if (payload.action !== "created") {
+      return false;
+    }
+
+    const project = yield* repo.findProjectByGithubRepo(payload.repository.full_name);
+
+    if (project === null) {
+      return false;
+    }
+
+    const existing = yield* repo.findPullRequestByGithubNumber(
+      project.id,
+      payload.pull_request.number,
+    );
+
+    let prId: string;
+
+    if (existing === null) {
+      const upserted = yield* repo.upsertPullRequest(
+        prUpsertInput(project.id, payload.pull_request),
+        "github",
+      );
+
+      prId = upserted.value.id;
+    } else {
+      prId = existing.id;
+    }
+
+    yield* repo.createInboxItem(
+      {
+        projectId: project.id,
+        kind: "comment",
+        title: `New review comment on PR #${payload.pull_request.number}: ${payload.pull_request.title}`,
+        body: payload.comment.body,
+        entityType: "pr",
+        entityId: prId,
+      },
       "github",
     );
 
@@ -1389,12 +1506,30 @@ const handleCheckRunWebhook = (
 
     const ciStatus = ciStatusFromGitHub(payload.check_run.status, payload.check_run.conclusion);
 
-    yield* repo.updatePullRequestCiStatus(
+    const updated = yield* repo.updatePullRequestCiStatus(
       project.id,
       payload.check_run.head_sha,
       ciStatus,
       "github",
     );
+
+    if (ciStatus === "failure") {
+      const firstPr = updated.value[0];
+      const entityId = firstPr !== undefined ? firstPr.id : payload.check_run.head_sha;
+      const checkName = payload.check_run.name ?? "CI check";
+
+      yield* repo.createInboxItem(
+        {
+          projectId: project.id,
+          kind: "ci_failed",
+          title: `CI failed: ${checkName}`,
+          body: `Checks failed for commit ${payload.check_run.head_sha}`,
+          entityType: "pr",
+          entityId,
+        },
+        "github",
+      );
+    }
 
     return true;
   });
@@ -1450,6 +1585,12 @@ export const processGitHubWebhook = (
 
       case "pull_request_review": {
         const handled = yield* handlePullRequestReviewWebhook(repo, payloadText);
+
+        return { handled, event: eventName };
+      }
+
+      case "pull_request_review_comment": {
+        const handled = yield* handlePullRequestReviewCommentWebhook(repo, payloadText);
 
         return { handled, event: eventName };
       }

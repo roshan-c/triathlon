@@ -1,12 +1,17 @@
 import { useSyncExternalStore } from "react";
 import type {
+  CreateCycleInput,
   CreateDocumentInput,
   CreateIssueInput,
   CreateProjectInput,
+  Cycle,
   Document,
   DocumentLink,
+  InboxItem,
   Issue,
   IssueComment,
+  IssueRelation,
+  IssueRelationKind,
   Project,
   PullRequest,
   SubmitPrReviewInput,
@@ -17,9 +22,9 @@ import type {
   WsDeltaMessage,
 } from "@triathlon/protocol";
 import * as api from "./api";
-import type { MergeMethod } from "./api";
+import type { MergeMethod, RolloverCycleResult } from "./api";
 
-export type View = "issues" | "prs" | "documents" | "settings";
+export type View = "issues" | "inbox" | "cycles" | "prs" | "documents" | "settings";
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
 
@@ -35,6 +40,9 @@ export interface StoreState {
   documents: Document[];
   documentLinks: DocumentLink[];
   pullRequests: PullRequest[];
+  cycles: Cycle[];
+  relations: IssueRelation[];
+  inbox: InboxItem[];
   error: string | null;
   lastSyncedAt: number | null;
 }
@@ -49,6 +57,9 @@ const initialState: StoreState = {
   documents: [],
   documentLinks: [],
   pullRequests: [],
+  cycles: [],
+  relations: [],
+  inbox: [],
   error: null,
   lastSyncedAt: null,
 };
@@ -115,6 +126,9 @@ function applySync(response: SyncResponse): void {
     documents: [...response.documents],
     documentLinks: [...response.documentLinks],
     pullRequests: [...response.pullRequests],
+    cycles: [...response.cycles],
+    relations: [...response.relations],
+    inbox: [...response.inbox],
     lastSyncedAt: Date.now(),
   }));
 }
@@ -279,6 +293,9 @@ async function runInit(): Promise<void> {
       documents: snapshot !== null ? [...snapshot.documents] : previous.documents,
       documentLinks: snapshot !== null ? [...snapshot.documentLinks] : previous.documentLinks,
       pullRequests: snapshot !== null ? [...snapshot.pullRequests] : previous.pullRequests,
+      cycles: snapshot !== null ? [...snapshot.cycles] : previous.cycles,
+      relations: snapshot !== null ? [...snapshot.relations] : previous.relations,
+      inbox: snapshot !== null ? [...snapshot.inbox] : previous.inbox,
       lastSyncedAt: snapshot !== null ? Date.now() : previous.lastSyncedAt,
       error: initialError,
     }));
@@ -348,6 +365,8 @@ export async function updateIssue(issueId: string, patch: UpdateIssueInput): Pro
   const optimistic: Issue = {
     id: current.id,
     projectId: current.projectId,
+    parentId: patch.parentId !== undefined ? patch.parentId : current.parentId,
+    cycleId: patch.cycleId !== undefined ? patch.cycleId : current.cycleId,
     number: current.number,
     identifier: current.identifier,
     title: patch.title ?? current.title,
@@ -495,9 +514,14 @@ export async function updateProject(
 export async function deleteProject(projectId: string): Promise<boolean> {
   const previousState = state;
   const remainingDocIds = new Set<string>();
+  const removedIssueIds = new Set<string>();
 
   for (const document of previousState.documents) {
     if (document.projectId !== projectId) remainingDocIds.add(document.id);
+  }
+
+  for (const issue of previousState.issues) {
+    if (issue.projectId === projectId) removedIssueIds.add(issue.id);
   }
 
   update((previous) => ({
@@ -509,6 +533,13 @@ export async function deleteProject(projectId: string): Promise<boolean> {
     pullRequests: previous.pullRequests.filter(
       (pullRequest) => pullRequest.projectId !== projectId,
     ),
+    cycles: previous.cycles.filter((cycle) => cycle.projectId !== projectId),
+    relations: previous.relations.filter(
+      (relation) =>
+        !removedIssueIds.has(relation.sourceIssueId) &&
+        !removedIssueIds.has(relation.targetIssueId),
+    ),
+    inbox: previous.inbox.filter((item) => item.projectId !== projectId),
   }));
 
   try {
@@ -525,6 +556,9 @@ export async function deleteProject(projectId: string): Promise<boolean> {
       documents: previousState.documents,
       documentLinks: previousState.documentLinks,
       pullRequests: previousState.pullRequests,
+      cycles: previousState.cycles,
+      relations: previousState.relations,
+      inbox: previousState.inbox,
       error: message,
     }));
 
@@ -771,4 +805,245 @@ export function rebasePr(prId: string): Promise<boolean> {
 
 export function rerunPrChecks(prId: string): Promise<boolean> {
   return runPrMutation(() => api.rerunPrChecks(prId));
+}
+
+export async function createCycle(input: CreateCycleInput): Promise<Cycle | null> {
+  try {
+    const cycle = await api.createCycle(input);
+
+    update((previous) => {
+      const exists = previous.cycles.some((item) => item.id === cycle.id);
+
+      if (exists) {
+        return {
+          ...previous,
+          cycles: previous.cycles.map((item) => (item.id === cycle.id ? cycle : item)),
+        };
+      }
+
+      return { ...previous, cycles: [...previous.cycles, cycle] };
+    });
+    scheduleSync();
+
+    return cycle;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    update((previous) => ({ ...previous, error: message }));
+
+    return null;
+  }
+}
+
+export async function rolloverCycle(
+  cycleId: string,
+  nextCycleId?: string | null,
+): Promise<RolloverCycleResult | null> {
+  try {
+    const result = await api.rolloverCycle(cycleId, nextCycleId);
+    const nowIso = new Date().toISOString();
+
+    update((previous) => {
+      const mappedCycles = previous.cycles.map((cycle) =>
+        cycle.id === cycleId ? result.cycle : cycle,
+      );
+
+      const nextExists = mappedCycles.some((cycle) => cycle.id === result.nextCycle.id);
+
+      const cycles = nextExists
+        ? mappedCycles.map((cycle) => (cycle.id === result.nextCycle.id ? result.nextCycle : cycle))
+        : [...mappedCycles, result.nextCycle];
+
+      const issues = previous.issues.map((issue) => {
+        if (issue.cycleId !== cycleId) return issue;
+
+        if (issue.status === "done" || issue.status === "canceled") return issue;
+
+        return { ...issue, cycleId: result.nextCycle.id, updatedAt: nowIso };
+      });
+
+      return { ...previous, cycles, issues };
+    });
+    scheduleSync();
+
+    return result;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    update((previous) => ({ ...previous, error: message }));
+
+    return null;
+  }
+}
+
+export async function deleteCycle(cycleId: string): Promise<boolean> {
+  const previousCycles = state.cycles;
+  const previousIssues = state.issues;
+
+  update((previous) => ({
+    ...previous,
+    cycles: previous.cycles.filter((cycle) => cycle.id !== cycleId),
+    issues: previous.issues.map((issue) =>
+      issue.cycleId === cycleId ? { ...issue, cycleId: null } : issue,
+    ),
+  }));
+
+  try {
+    await api.deleteCycle(cycleId);
+    scheduleSync();
+
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    update((previous) => ({
+      ...previous,
+      cycles: previousCycles,
+      issues: previousIssues,
+      error: message,
+    }));
+
+    return false;
+  }
+}
+
+export async function createIssueRelation(
+  sourceIssueId: string,
+  targetIssueId: string,
+  kind: IssueRelationKind = "relates_to",
+): Promise<IssueRelation | null> {
+  try {
+    const relation = await api.createIssueRelation(sourceIssueId, targetIssueId, kind);
+
+    update((previous) => {
+      const exists = previous.relations.some((item) => item.id === relation.id);
+
+      if (exists) {
+        return {
+          ...previous,
+          relations: previous.relations.map((item) => (item.id === relation.id ? relation : item)),
+        };
+      }
+
+      return { ...previous, relations: [...previous.relations, relation] };
+    });
+    scheduleSync();
+
+    return relation;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    update((previous) => ({ ...previous, error: message }));
+
+    return null;
+  }
+}
+
+export async function deleteRelation(relationId: string): Promise<boolean> {
+  const previousRelations = state.relations;
+
+  update((previous) => ({
+    ...previous,
+    relations: previous.relations.filter((relation) => relation.id !== relationId),
+  }));
+
+  try {
+    await api.deleteRelation(relationId);
+    scheduleSync();
+
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    update((previous) => ({
+      ...previous,
+      relations: previousRelations,
+      error: message,
+    }));
+
+    return false;
+  }
+}
+
+export async function markInboxRead(inboxId: string): Promise<InboxItem | null> {
+  const current = state.inbox.find((item) => item.id === inboxId);
+
+  if (current === undefined) return null;
+
+  const optimistic: InboxItem = {
+    ...current,
+    readAt: current.readAt ?? new Date().toISOString(),
+  };
+
+  update((previous) => ({
+    ...previous,
+    inbox: previous.inbox.map((item) => (item.id === inboxId ? optimistic : item)),
+  }));
+
+  try {
+    const updated = await api.markInboxRead(inboxId);
+
+    update((previous) => ({
+      ...previous,
+      inbox: previous.inbox.map((item) => (item.id === inboxId ? updated : item)),
+    }));
+    scheduleSync();
+
+    return updated;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    update((previous) => ({
+      ...previous,
+      inbox: previous.inbox.map((item) => (item.id === inboxId ? current : item)),
+      error: message,
+    }));
+
+    return null;
+  }
+}
+
+export async function markAllInboxRead(projectId?: string): Promise<boolean> {
+  const previousInbox = state.inbox;
+  const readAt = new Date().toISOString();
+
+  update((previous) => ({
+    ...previous,
+    inbox: previous.inbox.map((item) => {
+      if (item.readAt !== null) return item;
+
+      if (projectId !== undefined && item.projectId !== projectId && item.projectId !== null) {
+        return item;
+      }
+
+      return { ...item, readAt };
+    }),
+  }));
+
+  try {
+    await api.markAllInboxRead(projectId);
+    scheduleSync();
+
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    update((previous) => ({ ...previous, inbox: previousInbox, error: message }));
+
+    return false;
+  }
+}
+
+export async function deleteInboxItem(inboxId: string): Promise<boolean> {
+  const previousInbox = state.inbox;
+
+  update((previous) => ({
+    ...previous,
+    inbox: previous.inbox.filter((item) => item.id !== inboxId),
+  }));
+
+  try {
+    await api.deleteInboxItem(inboxId);
+    scheduleSync();
+
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    update((previous) => ({ ...previous, inbox: previousInbox, error: message }));
+
+    return false;
+  }
 }

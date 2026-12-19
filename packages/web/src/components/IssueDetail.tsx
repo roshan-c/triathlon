@@ -1,10 +1,12 @@
 import {
+  CircleDot,
   ExternalLink,
   FileText,
   GitPullRequest,
   Link2,
   MessageSquare,
   Pencil,
+  Plus,
   Send,
   Trash2,
   X,
@@ -15,6 +17,7 @@ import type {
   Document,
   Issue,
   IssueDetailResponse,
+  IssueRelation,
   Project,
   PullRequest,
 } from "@triathlon/protocol";
@@ -22,7 +25,10 @@ import * as api from "../lib/api";
 import { formatDateTime, formatRelativeTime, initials } from "../lib/format";
 import {
   addIssueComment,
+  createIssue,
+  createIssueRelation,
   deleteIssue,
+  deleteRelation,
   getState,
   linkDocumentIssue,
   unlinkDocumentIssue,
@@ -49,6 +55,23 @@ interface IssueDetailProps {
   onClose: () => void;
   onOpenPr: (prId: string) => void;
   onOpenDocument: (docId: string) => void;
+  onOpenIssue: (issueId: string) => void;
+}
+
+type RelationDirection = "relates_to" | "blocks" | "blocked_by";
+
+function parseRelationDirection(value: string): RelationDirection {
+  if (value === "blocks" || value === "blocked_by") return value;
+
+  return "relates_to";
+}
+
+function relationLabel(relation: IssueRelation, issueId: string): string {
+  if (relation.kind === "relates_to") return "Relates to";
+
+  if (relation.sourceIssueId === issueId) return "Blocks";
+
+  return "Blocked by";
 }
 
 function githubIssueLink(project: Project | null, issue: Issue | null): string | null {
@@ -59,7 +82,13 @@ function githubIssueLink(project: Project | null, issue: Issue | null): string |
   return `https://github.com/${project.githubRepo}/issues/${issue.githubIssueNumber}`;
 }
 
-export function IssueDetail({ issueId, onClose, onOpenPr, onOpenDocument }: IssueDetailProps) {
+export function IssueDetail({
+  issueId,
+  onClose,
+  onOpenPr,
+  onOpenDocument,
+  onOpenIssue,
+}: IssueDetailProps) {
   const state = useAppState();
   const storeIssue = state.issues.find((item) => item.id === issueId);
   const [detail, setDetail] = useState<IssueDetailResponse | null>(null);
@@ -73,6 +102,9 @@ export function IssueDetail({ issueId, onClose, onOpenPr, onOpenDocument }: Issu
   const [commentSubmitting, setCommentSubmitting] = useState(false);
   const [commentError, setCommentError] = useState<string | null>(null);
   const [docToLink, setDocToLink] = useState("");
+  const [subIssueTitle, setSubIssueTitle] = useState("");
+  const [relationTargetId, setRelationTargetId] = useState("");
+  const [relationDirection, setRelationDirection] = useState<RelationDirection>("relates_to");
 
   const issue = storeIssue ?? detail?.issue ?? null;
 
@@ -261,6 +293,37 @@ export function IssueDetail({ issueId, onClose, onOpenPr, onOpenDocument }: Issu
     if (deleted) onClose();
   }
 
+  async function addSubIssue(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (issue === null) return;
+
+    const title = subIssueTitle.trim();
+
+    if (title.length === 0) return;
+
+    const created = await createIssue({ projectId: issue.projectId, parentId: issue.id, title });
+
+    if (created !== null) setSubIssueTitle("");
+  }
+
+  async function handleAddRelation() {
+    if (issue === null || relationTargetId.length === 0) return;
+
+    if (relationDirection === "blocked_by") {
+      const created = await createIssueRelation(relationTargetId, issue.id, "blocks");
+
+      if (created !== null) setRelationTargetId("");
+
+      return;
+    }
+
+    const kind = relationDirection === "blocks" ? "blocks" : "relates_to";
+    const created = await createIssueRelation(issue.id, relationTargetId, kind);
+
+    if (created !== null) setRelationTargetId("");
+  }
+
   if (issue === null) {
     return (
       <div className="flex h-full flex-col bg-app">
@@ -282,6 +345,30 @@ export function IssueDetail({ issueId, onClose, onOpenPr, onOpenDocument }: Issu
       </div>
     );
   }
+
+  const projectCycles = state.cycles.filter((cycle) => cycle.projectId === issue.projectId);
+
+  projectCycles.sort((left, right) => right.startsAt.localeCompare(left.startsAt));
+
+  const parentCandidates = state.issues.filter(
+    (candidate) => candidate.projectId === issue.projectId && candidate.id !== issue.id,
+  );
+
+  parentCandidates.sort((left, right) => left.identifier.localeCompare(right.identifier));
+
+  const childIssues = state.issues.filter((candidate) => candidate.parentId === issue.id);
+
+  childIssues.sort((left, right) => left.identifier.localeCompare(right.identifier));
+
+  let childDone = 0;
+
+  for (const child of childIssues) {
+    if (child.status === "done") childDone += 1;
+  }
+
+  const issueRelations = state.relations.filter(
+    (relation) => relation.sourceIssueId === issue.id || relation.targetIssueId === issue.id,
+  );
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-app">
@@ -365,6 +452,54 @@ export function IssueDetail({ issueId, onClose, onOpenPr, onOpenDocument }: Issu
                   {ISSUE_PRIORITY_ORDER.map((option) => (
                     <option key={option} value={option}>
                       {issuePriorityLabel(option)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="mt-3 grid grid-cols-2 gap-3">
+              <div>
+                <label className="field-label" htmlFor="issue-detail-cycle">
+                  Cycle
+                </label>
+                <select
+                  id="issue-detail-cycle"
+                  className="field"
+                  value={issue.cycleId ?? ""}
+                  onChange={(event) => {
+                    const value = event.target.value;
+
+                    void updateIssue(issue.id, { cycleId: value === "" ? null : value });
+                  }}
+                >
+                  <option value="">None</option>
+                  {projectCycles.map((cycle) => (
+                    <option key={cycle.id} value={cycle.id}>
+                      {cycle.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="field-label" htmlFor="issue-detail-parent">
+                  Parent issue
+                </label>
+                <select
+                  id="issue-detail-parent"
+                  className="field"
+                  value={issue.parentId ?? ""}
+                  onChange={(event) => {
+                    const value = event.target.value;
+
+                    void updateIssue(issue.id, { parentId: value === "" ? null : value });
+                  }}
+                >
+                  <option value="">None</option>
+                  {parentCandidates.map((candidate) => (
+                    <option key={candidate.id} value={candidate.id}>
+                      {candidate.identifier} · {candidate.title}
                     </option>
                   ))}
                 </select>
@@ -514,6 +649,166 @@ export function IssueDetail({ issueId, onClose, onOpenPr, onOpenDocument }: Issu
               <p className="rounded-lg border border-dashed border-line px-3.5 py-3 text-xs text-dim">
                 No description yet. Click Edit to add Markdown.
               </p>
+            )}
+          </section>
+
+          <section>
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-dim">
+                <CircleDot size={12} />
+                Sub-issues
+                {childIssues.length > 0 && (
+                  <span className="rounded-full bg-elevated px-1.5 text-[10px] font-medium text-muted tabular-nums">
+                    {childDone}/{childIssues.length}
+                  </span>
+                )}
+              </h3>
+            </div>
+
+            {childIssues.length === 0 ? (
+              <p className="text-xs text-dim">No sub-issues yet.</p>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {childIssues.map((child) => (
+                  <button
+                    key={child.id}
+                    type="button"
+                    onClick={() => onOpenIssue(child.id)}
+                    className="flex items-center gap-2 rounded-md border border-line bg-panel px-3 py-2 text-left text-xs transition-colors hover:bg-hover"
+                  >
+                    <StatusIcon status={child.status} size={13} />
+                    <span className="font-mono text-[11px] text-dim">{child.identifier}</span>
+                    <span className="min-w-0 flex-1 truncate font-medium text-fg">
+                      {child.title}
+                    </span>
+                    <span className="shrink-0 text-[10.5px] text-dim">
+                      {issueStatusLabel(child.status)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <form
+              onSubmit={(event) => void addSubIssue(event)}
+              className="mt-2 flex items-center gap-1.5"
+            >
+              <input
+                value={subIssueTitle}
+                onChange={(event) => setSubIssueTitle(event.target.value)}
+                placeholder="+ Add sub-issue"
+                aria-label="Add sub-issue title"
+                className="field h-7 text-[11.5px]"
+              />
+              <button
+                type="submit"
+                className="btn btn-secondary h-7 px-2 text-[11px]"
+                disabled={subIssueTitle.trim().length === 0}
+              >
+                <Plus size={12} />
+                Add
+              </button>
+            </form>
+          </section>
+
+          <section>
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <h3 className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-dim">
+                <Link2 size={12} />
+                Relations
+                {issueRelations.length > 0 && (
+                  <span className="text-dim">({issueRelations.length})</span>
+                )}
+              </h3>
+            </div>
+
+            {issueRelations.length === 0 ? (
+              <p className="text-xs text-dim">No relations yet.</p>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {issueRelations.map((relation) => {
+                  const otherId =
+                    relation.sourceIssueId === issue.id
+                      ? relation.targetIssueId
+                      : relation.sourceIssueId;
+
+                  const other = state.issues.find((candidate) => candidate.id === otherId);
+
+                  return (
+                    <div
+                      key={relation.id}
+                      className="flex items-center gap-2 rounded-md border border-line bg-panel px-3 py-2 text-xs"
+                    >
+                      <span className="shrink-0 rounded-full border border-line bg-elevated px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                        {relationLabel(relation, issue.id)}
+                      </span>
+                      {other !== undefined ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenIssue(other.id)}
+                          className="min-w-0 flex-1 truncate text-left text-[12px] font-medium text-fg hover:text-accent"
+                        >
+                          <span className="mr-1.5 font-mono text-[10.5px] text-dim">
+                            {other.identifier}
+                          </span>
+                          {other.title}
+                        </button>
+                      ) : (
+                        <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-dim">
+                          {otherId}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void deleteRelation(relation.id)}
+                        className="btn btn-ghost btn-icon h-6 w-6"
+                        aria-label="Remove relation"
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {parentCandidates.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <select
+                  value={relationDirection}
+                  onChange={(event) =>
+                    setRelationDirection(parseRelationDirection(event.target.value))
+                  }
+                  className="field h-7 w-[116px] text-[11px]"
+                  aria-label="Relation type"
+                >
+                  <option value="relates_to">Relates to</option>
+                  <option value="blocks">Blocks</option>
+                  <option value="blocked_by">Blocked by</option>
+                </select>
+                <select
+                  value={relationTargetId}
+                  onChange={(event) => setRelationTargetId(event.target.value)}
+                  className="field h-7 min-w-[140px] flex-1 text-[11px]"
+                  aria-label="Choose issue to relate"
+                >
+                  <option value="">Select issue…</option>
+                  {parentCandidates.map((candidate) => (
+                    <option key={candidate.id} value={candidate.id}>
+                      {candidate.identifier} · {candidate.title}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-secondary h-7 px-2 text-[11px]"
+                  disabled={relationTargetId.length === 0}
+                  onClick={() => void handleAddRelation()}
+                >
+                  <Plus size={12} />
+                  Add
+                </button>
+              </div>
             )}
           </section>
 

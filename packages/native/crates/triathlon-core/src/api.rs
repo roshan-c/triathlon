@@ -8,10 +8,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::models::{
-    ApiTokenInfo, AuthMeResponse, CreateCommentInput, CreateDocumentInput, CreateIssueInput,
-    CreateProjectInput, CreateTokenInput, CreateTokenResponse, Document, GitHubAppInfoResponse,
-    GitHubSyncBackfillResponse, Issue, IssueComment, IssueDetailResponse, MergePrInput,
-    PrDetailResponse, PrInlineCommentInput, Project, SubmitPrReviewInput, SyncResponse,
+    ApiTokenInfo, AuthMeResponse, CreateCommentInput, CreateCycleInput, CreateDocumentInput,
+    CreateIssueInput, CreateIssueRelationInput, CreateProjectInput, CreateTokenInput,
+    CreateTokenResponse, Cycle, Document, GitHubAppInfoResponse, GitHubSyncBackfillResponse,
+    Issue, IssueComment, IssueDetailResponse, IssueRelation, MergePrInput,
+    PrDetailResponse, PrInlineCommentInput, Project, SearchHit, SubmitPrReviewInput, SyncResponse,
     UpdateDocumentInput, UpdateIssueInput, UserConfig,
 };
 
@@ -49,6 +50,18 @@ pub fn cache_path() -> Option<PathBuf> {
     #[cfg(not(target_os = "ios"))]
     {
         Some(dir.join("cache.json"))
+    }
+}
+
+pub fn outbox_path() -> Option<PathBuf> {
+    let dir = data_dir()?;
+    #[cfg(target_os = "ios")]
+    {
+        Some(dir.join("triathlon-outbox.json"))
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        Some(dir.join("outbox.json"))
     }
 }
 
@@ -132,7 +145,7 @@ impl ApiClient {
         format!("{}{}", self.base_url, path)
     }
 
-    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+    fn get_text(&self, path: &str) -> Result<String, String> {
         let mut resp = self
             .agent()
             .get(&self.url(path))
@@ -148,6 +161,11 @@ impl ApiClient {
         if !(200..300).contains(&status) {
             return Err(format!("HTTP {status}: {}", summarize(&text)));
         }
+        Ok(text)
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        let text = self.get_text(path)?;
         serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))
     }
 
@@ -366,6 +384,77 @@ impl ApiClient {
     pub fn revoke_token(&self, id: &str) -> Result<(), String> {
         self.delete_empty(&format!("/api/tokens/{id}"))
     }
+
+    fn post_empty(&self, path: &str) -> Result<(), String> {
+        let mut resp = self
+            .agent()
+            .post(&self.url(path))
+            .header("Accept", "application/json")
+            .header("Authorization", &self.auth_header())
+            .send("")
+            .map_err(|e| format!("Request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(format!("HTTP {status}: {}", summarize(&text)));
+        }
+        Ok(())
+    }
+
+    pub fn mark_inbox_read(&self, id: &str) -> Result<(), String> {
+        self.post_empty(&format!("/api/inbox/{id}/read"))
+    }
+
+    pub fn mark_all_inbox_read(&self) -> Result<(), String> {
+        self.post_empty("/api/inbox/read-all")
+    }
+
+    pub fn delete_inbox_item(&self, id: &str) -> Result<(), String> {
+        self.delete_empty(&format!("/api/inbox/{id}"))
+    }
+
+    pub fn create_cycle(&self, input: &CreateCycleInput) -> Result<Cycle, String> {
+        self.send_json("POST", "/api/cycles", input)
+    }
+
+    pub fn rollover_cycle(&self, id: &str) -> Result<Cycle, String> {
+        self.send_json(
+            "POST",
+            &format!("/api/cycles/{id}/rollover"),
+            &serde_json::json!({}),
+        )
+    }
+
+    pub fn create_issue_relation(
+        &self,
+        issue_id: &str,
+        target_issue_id: &str,
+        kind: &str,
+    ) -> Result<IssueRelation, String> {
+        let input = CreateIssueRelationInput {
+            target_issue_id: target_issue_id.to_owned(),
+            kind: kind.to_owned(),
+        };
+        self.send_json("POST", &format!("/api/issues/{issue_id}/relations"), &input)
+    }
+
+    pub fn delete_relation(&self, id: &str) -> Result<(), String> {
+        self.delete_empty(&format!("/api/relations/{id}"))
+    }
+
+    pub fn search_workspace(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+    ) -> Result<Vec<SearchHit>, String> {
+        let mut path = format!("/api/search?q={}", encode_query_param(query.trim()));
+        if let Some(pid) = project_id.filter(|p| !p.is_empty()) {
+            path.push_str("&projectId=");
+            path.push_str(&encode_query_param(pid));
+        }
+        let text = self.get_text(&path)?;
+        parse_search_hits(&text)
+    }
 }
 
 fn summarize(text: &str) -> String {
@@ -375,4 +464,40 @@ fn summarize(text: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+
+fn encode_query_param(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn parse_search_hits(text: &str) -> Result<Vec<SearchHit>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let array = if let Some(arr) = value.as_array() {
+        arr.clone()
+    } else if let Some(arr) = value
+        .get("hits")
+        .or_else(|| value.get("results"))
+        .or_else(|| value.get("items"))
+        .and_then(|v| v.as_array())
+    {
+        arr.clone()
+    } else if value.is_object() {
+        vec![value]
+    } else {
+        Vec::new()
+    };
+    serde_json::from_value::<Vec<SearchHit>>(serde_json::Value::Array(array))
+        .map_err(|e| format!("Invalid search results: {e}"))
 }

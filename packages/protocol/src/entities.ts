@@ -47,6 +47,8 @@ export type Project = Schema.Schema.Type<typeof Project>;
 export const Issue = Schema.Struct({
   id: Schema.String,
   projectId: Schema.String,
+  parentId: Schema.NullOr(Schema.String),
+  cycleId: Schema.NullOr(Schema.String),
   number: Schema.Number,
   identifier: Schema.String,
   title: Schema.String,
@@ -62,6 +64,80 @@ export const Issue = Schema.Struct({
 });
 
 export type Issue = Schema.Schema.Type<typeof Issue>;
+
+export const CycleStatus = Schema.Literals(["upcoming", "active", "completed"]);
+
+export type CycleStatus = Schema.Schema.Type<typeof CycleStatus>;
+
+export const Cycle = Schema.Struct({
+  id: Schema.String,
+  projectId: Schema.String,
+  number: Schema.Number,
+  name: Schema.String,
+  startsAt: Schema.String,
+  endsAt: Schema.String,
+  status: CycleStatus,
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+
+export type Cycle = Schema.Schema.Type<typeof Cycle>;
+
+export const IssueRelationKind = Schema.Literals(["blocks", "relates_to"]);
+
+export type IssueRelationKind = Schema.Schema.Type<typeof IssueRelationKind>;
+
+export const IssueRelation = Schema.Struct({
+  id: Schema.String,
+  sourceIssueId: Schema.String,
+  targetIssueId: Schema.String,
+  kind: IssueRelationKind,
+  createdAt: Schema.String,
+});
+
+export type IssueRelation = Schema.Schema.Type<typeof IssueRelation>;
+
+export const InboxKind = Schema.Literals([
+  "pr_review_requested",
+  "ci_failed",
+  "comment",
+  "issue_activity",
+]);
+
+export type InboxKind = Schema.Schema.Type<typeof InboxKind>;
+
+export const InboxEntityType = Schema.Literals(["issue", "pr", "document"]);
+
+export type InboxEntityType = Schema.Schema.Type<typeof InboxEntityType>;
+
+export const InboxItem = Schema.Struct({
+  id: Schema.String,
+  projectId: Schema.NullOr(Schema.String),
+  kind: InboxKind,
+  title: Schema.String,
+  body: Schema.String,
+  entityType: InboxEntityType,
+  entityId: Schema.String,
+  readAt: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+});
+
+export type InboxItem = Schema.Schema.Type<typeof InboxItem>;
+
+export const SearchEntityType = Schema.Literals(["issue", "comment", "document", "pr"]);
+
+export type SearchEntityType = Schema.Schema.Type<typeof SearchEntityType>;
+
+export const SearchHit = Schema.Struct({
+  entityType: SearchEntityType,
+  entityId: Schema.String,
+  projectId: Schema.String,
+  title: Schema.String,
+  snippet: Schema.String,
+  identifier: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+
+export type SearchHit = Schema.Schema.Type<typeof SearchHit>;
 
 export const IssueComment = Schema.Struct({
   id: Schema.String,
@@ -164,6 +240,9 @@ export const EntityType = Schema.Literals([
   "comment",
   "document",
   "pull_request",
+  "cycle",
+  "relation",
+  "inbox",
 ]);
 
 export type EntityType = Schema.Schema.Type<typeof EntityType>;

@@ -3,12 +3,17 @@ import { Context, Effect, Schema } from "effect";
 import {
   CiStatus,
   ConflictError,
+  CycleStatus,
   DocumentFormat,
+  InboxEntityType,
+  InboxKind,
   IssuePriority,
+  IssueRelationKind,
   IssueStatus,
   NotFoundError,
   PrState,
   ReviewState,
+  SearchEntityType,
   StorageError,
   ValidationError,
 } from "@triathlon/protocol";
@@ -16,24 +21,31 @@ import {
 import type {
   ApiTokenInfo,
   CreateCommentInput,
+  CreateCycleInput,
   CreateDocumentInput,
   CreateIssueInput,
+  CreateIssueRelationInput,
   CreateProjectInput,
   CreateTokenResponse,
+  Cycle,
   Document,
   DocumentLink,
   EntityType,
+  InboxItem,
   Issue,
   IssueComment,
   IssueDetailResponse,
+  IssueRelation,
   LinkDocumentIssueInput,
   Project,
   PullRequest,
+  SearchHit,
   SyncResponse,
   TriEvent,
   TriPushConflict,
   TriPushRequest,
   TriPushResponse,
+  UpdateCycleInput,
   UpdateDocumentInput,
   UpdateIssueInput,
   UpdateProjectInput,
@@ -53,6 +65,33 @@ export interface MutationResult<A> {
 export interface IssueFilter {
   readonly projectId?: string;
   readonly status?: IssueStatus;
+  readonly parentId?: string | null;
+  readonly cycleId?: string | null;
+}
+
+export interface CycleFilter {
+  readonly projectId?: string;
+  readonly status?: CycleStatus;
+}
+
+export interface InboxFilter {
+  readonly projectId?: string;
+  readonly unreadOnly?: boolean;
+}
+
+export interface CreateInboxItemInput {
+  readonly projectId: string | null;
+  readonly kind: InboxKind;
+  readonly title: string;
+  readonly body?: string;
+  readonly entityType: InboxEntityType;
+  readonly entityId: string;
+}
+
+export interface RolloverCycleResult {
+  readonly cycle: Cycle;
+  readonly nextCycle: Cycle;
+  readonly movedIssueCount: number;
 }
 
 export interface DocumentFilter {
@@ -118,6 +157,52 @@ export interface TriRepoService {
     actor: string,
     githubCommentId?: number | null,
   ): Effect.Effect<MutationResult<IssueComment>, RepoError>;
+
+  listCycles(filter?: CycleFilter): Effect.Effect<Cycle[], RepoError>;
+  getCycle(id: string): Effect.Effect<Cycle, RepoError>;
+  createCycle(
+    input: CreateCycleInput,
+    actor: string,
+  ): Effect.Effect<MutationResult<Cycle>, RepoError>;
+  updateCycle(
+    id: string,
+    input: UpdateCycleInput,
+    actor: string,
+  ): Effect.Effect<MutationResult<Cycle>, RepoError>;
+  deleteCycle(id: string, actor: string): Effect.Effect<MutationResult<Cycle>, RepoError>;
+  rolloverCycle(
+    cycleId: string,
+    nextCycleId: string | undefined,
+    actor: string,
+  ): Effect.Effect<MutationResult<RolloverCycleResult>, RepoError>;
+
+  listRelations(issueId: string): Effect.Effect<IssueRelation[], RepoError>;
+  createRelation(
+    input: CreateIssueRelationInput,
+    actor: string,
+  ): Effect.Effect<MutationResult<IssueRelation>, RepoError>;
+  deleteRelation(
+    id: string,
+    actor: string,
+  ): Effect.Effect<MutationResult<IssueRelation>, RepoError>;
+
+  listInbox(filter?: InboxFilter): Effect.Effect<InboxItem[], RepoError>;
+  createInboxItem(
+    input: CreateInboxItemInput,
+    actor: string,
+  ): Effect.Effect<MutationResult<InboxItem>, RepoError>;
+  markInboxRead(id: string, actor: string): Effect.Effect<MutationResult<InboxItem>, RepoError>;
+  markAllInboxRead(
+    projectId: string | undefined,
+    actor: string,
+  ): Effect.Effect<MutationResult<number>, RepoError>;
+  deleteInboxItem(id: string, actor: string): Effect.Effect<MutationResult<InboxItem>, RepoError>;
+
+  searchWorkspace(
+    query: string,
+    projectId?: string,
+    limit?: number,
+  ): Effect.Effect<SearchHit[], RepoError>;
 
   listDocuments(filter: DocumentFilter): Effect.Effect<Document[], RepoError>;
   listProjectDocumentBlobKeys(projectId: string): Effect.Effect<string[], RepoError>;
@@ -203,6 +288,8 @@ interface ProjectRow {
 interface IssueRow {
   readonly id: string;
   readonly project_id: string;
+  readonly parent_id: string | null;
+  readonly cycle_id: string | null;
   readonly number: number;
   readonly identifier: string;
   readonly title: string;
@@ -215,6 +302,46 @@ interface IssueRow {
   readonly revision: number;
   readonly created_at: string;
   readonly updated_at: string;
+}
+
+interface CycleRow {
+  readonly id: string;
+  readonly project_id: string;
+  readonly number: number;
+  readonly name: string;
+  readonly starts_at: string;
+  readonly ends_at: string;
+  readonly status: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface IssueRelationRow {
+  readonly id: string;
+  readonly source_issue_id: string;
+  readonly target_issue_id: string;
+  readonly kind: string;
+  readonly created_at: string;
+}
+
+interface InboxItemRow {
+  readonly id: string;
+  readonly project_id: string | null;
+  readonly kind: string;
+  readonly title: string;
+  readonly body: string;
+  readonly entity_type: string;
+  readonly entity_id: string;
+  readonly read_at: string | null;
+  readonly created_at: string;
+}
+
+interface SearchRow {
+  readonly entity_type: string;
+  readonly entity_id: string;
+  readonly project_id: string;
+  readonly title: string;
+  readonly snippet: string | null;
 }
 
 interface IssueCommentRow {
@@ -322,6 +449,46 @@ const parseIssuePriority = (value: string): IssuePriority => {
   }
 };
 
+const parseCycleStatus = (value: string): CycleStatus => {
+  try {
+    return Schema.decodeUnknownSync(CycleStatus)(value);
+  } catch {
+    return "active";
+  }
+};
+
+const parseIssueRelationKind = (value: string): IssueRelationKind => {
+  try {
+    return Schema.decodeUnknownSync(IssueRelationKind)(value);
+  } catch {
+    return "relates_to";
+  }
+};
+
+const parseInboxKind = (value: string): InboxKind => {
+  try {
+    return Schema.decodeUnknownSync(InboxKind)(value);
+  } catch {
+    return "comment";
+  }
+};
+
+const parseInboxEntityType = (value: string): InboxEntityType => {
+  try {
+    return Schema.decodeUnknownSync(InboxEntityType)(value);
+  } catch {
+    return "issue";
+  }
+};
+
+const parseSearchEntityType = (value: string): SearchEntityType => {
+  if (value === "issue" || value === "comment" || value === "document" || value === "pr") {
+    return value;
+  }
+
+  return "issue";
+};
+
 const parsePrState = (value: string): PrState => {
   try {
     return Schema.decodeUnknownSync(PrState)(value);
@@ -359,6 +526,8 @@ const projectFromRow = (row: ProjectRow): Project => ({
 const issueFromRow = (row: IssueRow): Issue => ({
   id: row.id,
   projectId: row.project_id,
+  parentId: row.parent_id ?? null,
+  cycleId: row.cycle_id ?? null,
   number: row.number,
   identifier: row.identifier,
   title: row.title,
@@ -371,6 +540,38 @@ const issueFromRow = (row: IssueRow): Issue => ({
   revision: row.revision,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
+});
+
+const cycleFromRow = (row: CycleRow): Cycle => ({
+  id: row.id,
+  projectId: row.project_id,
+  number: row.number,
+  name: row.name,
+  startsAt: row.starts_at,
+  endsAt: row.ends_at,
+  status: parseCycleStatus(row.status),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+const relationFromRow = (row: IssueRelationRow): IssueRelation => ({
+  id: row.id,
+  sourceIssueId: row.source_issue_id,
+  targetIssueId: row.target_issue_id,
+  kind: parseIssueRelationKind(row.kind),
+  createdAt: row.created_at,
+});
+
+const inboxItemFromRow = (row: InboxItemRow): InboxItem => ({
+  id: row.id,
+  projectId: row.project_id,
+  kind: parseInboxKind(row.kind),
+  title: row.title,
+  body: row.body,
+  entityType: parseInboxEntityType(row.entity_type),
+  entityId: row.entity_id,
+  readAt: row.read_at,
+  createdAt: row.created_at,
 });
 
 const commentFromRow = (row: IssueCommentRow): IssueComment => ({
@@ -431,7 +632,10 @@ const parseEntityType = (value: string): EntityType => {
     value === "issue" ||
     value === "comment" ||
     value === "document" ||
-    value === "pull_request"
+    value === "pull_request" ||
+    value === "cycle" ||
+    value === "relation" ||
+    value === "inbox"
   ) {
     return value;
   }
@@ -602,6 +806,35 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
       ),
       (row) => row?.seq ?? 0,
     );
+
+  const upsertSearchIndex = (
+    entityType: SearchEntityType,
+    entityId: string,
+    projectId: string,
+    title: string,
+    body: string,
+  ): D1PreparedStatement[] => [
+    db
+      .prepare("DELETE FROM search_fts WHERE entity_type = ? AND entity_id = ?")
+      .bind(entityType, entityId),
+    db
+      .prepare(
+        "INSERT INTO search_fts (entity_type, entity_id, project_id, title, body) VALUES (?, ?, ?, ?, ?)",
+      )
+      .bind(entityType, entityId, projectId, title, body),
+  ];
+
+  const deleteSearchIndex = (
+    entityType: SearchEntityType,
+    entityId: string,
+  ): D1PreparedStatement[] => [
+    db
+      .prepare("DELETE FROM search_fts WHERE entity_type = ? AND entity_id = ?")
+      .bind(entityType, entityId),
+  ];
+
+  const findCycleRow = (id: string) =>
+    queryFirst<CycleRow>(db.prepare("SELECT * FROM cycles WHERE id = ? LIMIT 1").bind(id));
 
   const listProjects = (): Effect.Effect<Project[], RepoError> =>
     Effect.map(
@@ -808,6 +1041,14 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
           .bind(project.id, project.id),
         db
           .prepare(
+            "DELETE FROM issue_relations WHERE source_issue_id IN (SELECT id FROM issues WHERE project_id = ?) OR target_issue_id IN (SELECT id FROM issues WHERE project_id = ?)",
+          )
+          .bind(project.id, project.id),
+        db.prepare("DELETE FROM inbox_items WHERE project_id = ?").bind(project.id),
+        db.prepare("DELETE FROM cycles WHERE project_id = ?").bind(project.id),
+        db.prepare("DELETE FROM search_fts WHERE project_id = ?").bind(project.id),
+        db
+          .prepare(
             "DELETE FROM issue_comments WHERE issue_id IN (SELECT id FROM issues WHERE project_id = ?)",
           )
           .bind(project.id),
@@ -844,6 +1085,24 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
       if (filter.status !== undefined) {
         conditions.push("status = ?");
         bindings.push(filter.status);
+      }
+
+      if (filter.parentId !== undefined) {
+        if (filter.parentId === null) {
+          conditions.push("parent_id IS NULL");
+        } else {
+          conditions.push("parent_id = ?");
+          bindings.push(filter.parentId);
+        }
+      }
+
+      if (filter.cycleId !== undefined) {
+        if (filter.cycleId === null) {
+          conditions.push("cycle_id IS NULL");
+        } else {
+          conditions.push("cycle_id = ?");
+          bindings.push(filter.cycleId);
+        }
       }
 
       const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
@@ -961,6 +1220,8 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
       const issue: Issue = {
         id: crypto.randomUUID(),
         projectId: project.id,
+        parentId: input.parentId ?? null,
+        cycleId: input.cycleId ?? null,
         number,
         identifier: `${project.key}-${number}`,
         title,
@@ -977,11 +1238,13 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
 
       const statement = db
         .prepare(
-          "INSERT INTO issues (id, project_id, number, identifier, title, body_md, status, priority, labels, github_issue_number, github_sync_enabled, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "INSERT INTO issues (id, project_id, parent_id, cycle_id, number, identifier, title, body_md, status, priority, labels, github_issue_number, github_sync_enabled, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(
           issue.id,
           issue.projectId,
+          issue.parentId,
+          issue.cycleId,
           issue.number,
           issue.identifier,
           issue.title,
@@ -996,15 +1259,28 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
           issue.updatedAt,
         );
 
-      const seq = yield* batchWithEvent(db, [statement], {
-        projectId: issue.projectId,
-        entityType: "issue",
-        entityId: issue.id,
-        action: "created",
-        payloadJson: JSON.stringify(issue),
-        actor,
-        createdAt: now,
-      });
+      const seq = yield* batchWithEvent(
+        db,
+        [
+          statement,
+          ...upsertSearchIndex(
+            "issue",
+            issue.id,
+            issue.projectId,
+            issue.title,
+            `${issue.identifier}\n${issue.bodyMd}`,
+          ),
+        ],
+        {
+          projectId: issue.projectId,
+          entityType: "issue",
+          entityId: issue.id,
+          action: "created",
+          payloadJson: JSON.stringify(issue),
+          actor,
+          createdAt: now,
+        },
+      );
 
       return { value: issue, seq, projectId: issue.projectId };
     });
@@ -1040,6 +1316,8 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
         status: input.status === undefined ? current.status : input.status,
         priority: input.priority === undefined ? current.priority : input.priority,
         labels: input.labels === undefined ? current.labels : input.labels,
+        parentId: input.parentId === undefined ? current.parentId : input.parentId,
+        cycleId: input.cycleId === undefined ? current.cycleId : input.cycleId,
         githubIssueNumber:
           input.githubIssueNumber === undefined
             ? current.githubIssueNumber
@@ -1054,7 +1332,7 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
 
       const statement = db
         .prepare(
-          "UPDATE issues SET title = ?, body_md = ?, status = ?, priority = ?, labels = ?, github_issue_number = ?, github_sync_enabled = ?, revision = ?, updated_at = ? WHERE id = ?",
+          "UPDATE issues SET title = ?, body_md = ?, status = ?, priority = ?, labels = ?, parent_id = ?, cycle_id = ?, github_issue_number = ?, github_sync_enabled = ?, revision = ?, updated_at = ? WHERE id = ?",
         )
         .bind(
           next.title,
@@ -1062,6 +1340,8 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
           next.status,
           next.priority,
           JSON.stringify(next.labels),
+          next.parentId,
+          next.cycleId,
           next.githubIssueNumber,
           next.githubSyncEnabled ? 1 : 0,
           next.revision,
@@ -1069,15 +1349,28 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
           next.id,
         );
 
-      const seq = yield* batchWithEvent(db, [statement], {
-        projectId: next.projectId,
-        entityType: "issue",
-        entityId: next.id,
-        action: "updated",
-        payloadJson: JSON.stringify(next),
-        actor,
-        createdAt: now,
-      });
+      const seq = yield* batchWithEvent(
+        db,
+        [
+          statement,
+          ...upsertSearchIndex(
+            "issue",
+            next.id,
+            next.projectId,
+            next.title,
+            `${next.identifier}\n${next.bodyMd}`,
+          ),
+        ],
+        {
+          projectId: next.projectId,
+          entityType: "issue",
+          entityId: next.id,
+          action: "updated",
+          payloadJson: JSON.stringify(next),
+          actor,
+          createdAt: now,
+        },
+      );
 
       return { value: next, seq, projectId: next.projectId };
     });
@@ -1092,6 +1385,14 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
 
       const statements: D1PreparedStatement[] = [
         db.prepare("DELETE FROM document_links WHERE issue_id = ?").bind(issue.id),
+        db
+          .prepare("DELETE FROM issue_relations WHERE source_issue_id = ? OR target_issue_id = ?")
+          .bind(issue.id, issue.id),
+        db
+          .prepare(
+            "DELETE FROM search_fts WHERE (entity_type = 'issue' AND entity_id = ?) OR (entity_type = 'comment' AND entity_id IN (SELECT id FROM issue_comments WHERE issue_id = ?))",
+          )
+          .bind(issue.id, issue.id),
         db.prepare("DELETE FROM issue_comments WHERE issue_id = ?").bind(issue.id),
         db.prepare("DELETE FROM issues WHERE id = ?").bind(issue.id),
       ];
@@ -1135,15 +1436,28 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
             .prepare("UPDATE issue_comments SET body_md = ?, updated_at = ? WHERE id = ?")
             .bind(input.bodyMd, now, existing.id);
 
-          const seq = yield* batchWithEvent(db, [updateStatement], {
-            projectId: issue.projectId,
-            entityType: "comment",
-            entityId: existing.id,
-            action: "updated",
-            payloadJson: JSON.stringify({ ...existing, bodyMd: input.bodyMd, updatedAt: now }),
-            actor,
-            createdAt: now,
-          });
+          const seq = yield* batchWithEvent(
+            db,
+            [
+              updateStatement,
+              ...upsertSearchIndex(
+                "comment",
+                existing.id,
+                issue.projectId,
+                `Comment on ${issue.identifier}`,
+                input.bodyMd,
+              ),
+            ],
+            {
+              projectId: issue.projectId,
+              entityType: "comment",
+              entityId: existing.id,
+              action: "updated",
+              payloadJson: JSON.stringify({ ...existing, bodyMd: input.bodyMd, updatedAt: now }),
+              actor,
+              createdAt: now,
+            },
+          );
 
           return {
             value: { ...existing, bodyMd: input.bodyMd, updatedAt: now },
@@ -1184,17 +1498,1047 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
           comment.updatedAt,
         );
 
+      const seq = yield* batchWithEvent(
+        db,
+        [
+          statement,
+          ...upsertSearchIndex(
+            "comment",
+            comment.id,
+            issue.projectId,
+            `Comment on ${issue.identifier}`,
+            comment.bodyMd,
+          ),
+        ],
+        {
+          projectId: issue.projectId,
+          entityType: "comment",
+          entityId: comment.id,
+          action: "created",
+          payloadJson: JSON.stringify(comment),
+          actor,
+          createdAt: now,
+        },
+      );
+
+      return { value: comment, seq, projectId: issue.projectId };
+    });
+
+  const listCycles = (filter?: CycleFilter): Effect.Effect<Cycle[], RepoError> =>
+    Effect.gen(function* () {
+      const projectId = yield* resolveProjectId(filter?.projectId);
+      const conditions: string[] = [];
+      const bindings: Array<string | number | null> = [];
+
+      if (projectId !== undefined) {
+        conditions.push("project_id = ?");
+        bindings.push(projectId);
+      }
+
+      if (filter?.status !== undefined) {
+        conditions.push("status = ?");
+        bindings.push(filter.status);
+      }
+
+      const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
+
+      const rows = yield* queryAll<CycleRow>(
+        db
+          .prepare(`SELECT * FROM cycles${whereClause} ORDER BY number DESC, created_at DESC`)
+          .bind(...bindings),
+      );
+
+      const cycles: Cycle[] = [];
+
+      for (const row of rows) {
+        cycles.push(cycleFromRow(row));
+      }
+
+      return cycles;
+    });
+
+  const getCycle = (id: string): Effect.Effect<Cycle, RepoError> =>
+    Effect.gen(function* () {
+      const row = yield* findCycleRow(id);
+
+      if (row === null) {
+        return yield* new NotFoundError({
+          message: `Cycle "${id}" was not found`,
+          resource: "cycle",
+          id,
+        });
+      }
+
+      return cycleFromRow(row);
+    });
+
+  const createCycle = (
+    input: CreateCycleInput,
+    actor: string,
+  ): Effect.Effect<MutationResult<Cycle>, RepoError> =>
+    Effect.gen(function* () {
+      const projectRow = yield* findProjectRow(input.projectId);
+
+      if (projectRow === null) {
+        return yield* new NotFoundError({
+          message: `Project "${input.projectId}" was not found`,
+          resource: "project",
+          id: input.projectId,
+        });
+      }
+
+      const project = projectFromRow(projectRow);
+      const name = input.name.trim();
+      const startsAt = input.startsAt.trim();
+      const endsAt = input.endsAt.trim();
+
+      if (name.length === 0) {
+        return yield* new ValidationError({ message: "Cycle name is required", field: "name" });
+      }
+
+      if (startsAt.length === 0 || endsAt.length === 0) {
+        return yield* new ValidationError({
+          message: "Cycle start and end dates are required",
+          field: "startsAt",
+        });
+      }
+
+      const numberRow = yield* queryFirst<{ readonly next: number }>(
+        db
+          .prepare("SELECT COALESCE(MAX(number), 0) + 1 AS next FROM cycles WHERE project_id = ?")
+          .bind(project.id),
+      );
+
+      const number = numberRow?.next ?? 1;
+      const now = new Date().toISOString();
+
+      const cycle: Cycle = {
+        id: crypto.randomUUID(),
+        projectId: project.id,
+        number,
+        name,
+        startsAt,
+        endsAt,
+        status: input.status ?? "active",
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const statement = db
+        .prepare(
+          "INSERT INTO cycles (id, project_id, number, name, starts_at, ends_at, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(
+          cycle.id,
+          cycle.projectId,
+          cycle.number,
+          cycle.name,
+          cycle.startsAt,
+          cycle.endsAt,
+          cycle.status,
+          cycle.createdAt,
+          cycle.updatedAt,
+        );
+
       const seq = yield* batchWithEvent(db, [statement], {
-        projectId: issue.projectId,
-        entityType: "comment",
-        entityId: comment.id,
+        projectId: cycle.projectId,
+        entityType: "cycle",
+        entityId: cycle.id,
         action: "created",
-        payloadJson: JSON.stringify(comment),
+        payloadJson: JSON.stringify(cycle),
         actor,
         createdAt: now,
       });
 
-      return { value: comment, seq, projectId: issue.projectId };
+      return { value: cycle, seq, projectId: cycle.projectId };
+    });
+
+  const updateCycle = (
+    id: string,
+    input: UpdateCycleInput,
+    actor: string,
+  ): Effect.Effect<MutationResult<Cycle>, RepoError> =>
+    Effect.gen(function* () {
+      const row = yield* findCycleRow(id);
+
+      if (row === null) {
+        return yield* new NotFoundError({
+          message: `Cycle "${id}" was not found`,
+          resource: "cycle",
+          id,
+        });
+      }
+
+      const current = cycleFromRow(row);
+      const name = input.name === undefined ? current.name : input.name.trim();
+
+      if (name.length === 0) {
+        return yield* new ValidationError({ message: "Cycle name is required", field: "name" });
+      }
+
+      const startsAt = input.startsAt === undefined ? current.startsAt : input.startsAt.trim();
+      const endsAt = input.endsAt === undefined ? current.endsAt : input.endsAt.trim();
+
+      if (startsAt.length === 0 || endsAt.length === 0) {
+        return yield* new ValidationError({
+          message: "Cycle start and end dates are required",
+          field: "startsAt",
+        });
+      }
+
+      const now = new Date().toISOString();
+
+      const next: Cycle = {
+        ...current,
+        name,
+        startsAt,
+        endsAt,
+        status: input.status === undefined ? current.status : input.status,
+        updatedAt: now,
+      };
+
+      const statement = db
+        .prepare(
+          "UPDATE cycles SET name = ?, starts_at = ?, ends_at = ?, status = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(next.name, next.startsAt, next.endsAt, next.status, next.updatedAt, next.id);
+
+      const seq = yield* batchWithEvent(db, [statement], {
+        projectId: next.projectId,
+        entityType: "cycle",
+        entityId: next.id,
+        action: "updated",
+        payloadJson: JSON.stringify(next),
+        actor,
+        createdAt: now,
+      });
+
+      return { value: next, seq, projectId: next.projectId };
+    });
+
+  const deleteCycle = (
+    id: string,
+    actor: string,
+  ): Effect.Effect<MutationResult<Cycle>, RepoError> =>
+    Effect.gen(function* () {
+      const row = yield* findCycleRow(id);
+
+      if (row === null) {
+        return yield* new NotFoundError({
+          message: `Cycle "${id}" was not found`,
+          resource: "cycle",
+          id,
+        });
+      }
+
+      const cycle = cycleFromRow(row);
+      const now = new Date().toISOString();
+
+      const statements: D1PreparedStatement[] = [
+        db
+          .prepare(
+            "UPDATE issues SET cycle_id = NULL, revision = revision + 1, updated_at = ? WHERE cycle_id = ?",
+          )
+          .bind(now, cycle.id),
+        db.prepare("DELETE FROM cycles WHERE id = ?").bind(cycle.id),
+      ];
+
+      const seq = yield* batchWithEvent(db, statements, {
+        projectId: cycle.projectId,
+        entityType: "cycle",
+        entityId: cycle.id,
+        action: "deleted",
+        payloadJson: JSON.stringify(cycle),
+        actor,
+        createdAt: now,
+      });
+
+      return { value: cycle, seq, projectId: cycle.projectId };
+    });
+
+  const rolloverCycle = (
+    cycleId: string,
+    nextCycleId: string | undefined,
+    actor: string,
+  ): Effect.Effect<MutationResult<RolloverCycleResult>, RepoError> =>
+    Effect.gen(function* () {
+      const currentRow = yield* findCycleRow(cycleId);
+
+      if (currentRow === null) {
+        return yield* new NotFoundError({
+          message: `Cycle "${cycleId}" was not found`,
+          resource: "cycle",
+          id: cycleId,
+        });
+      }
+
+      const current = cycleFromRow(currentRow);
+      const now = new Date().toISOString();
+      const statements: D1PreparedStatement[] = [];
+      let nextCycle: Cycle;
+
+      if (nextCycleId !== undefined && nextCycleId.trim().length > 0) {
+        const nextRow = yield* findCycleRow(nextCycleId.trim());
+
+        if (nextRow === null) {
+          return yield* new NotFoundError({
+            message: `Cycle "${nextCycleId}" was not found`,
+            resource: "cycle",
+            id: nextCycleId,
+          });
+        }
+
+        if (nextRow.project_id !== current.projectId) {
+          return yield* new ValidationError({
+            message: "Target cycle must belong to the same project",
+            field: "nextCycleId",
+          });
+        }
+
+        nextCycle = cycleFromRow(nextRow);
+      } else {
+        const numberRow = yield* queryFirst<{ readonly next: number }>(
+          db
+            .prepare("SELECT COALESCE(MAX(number), 0) + 1 AS next FROM cycles WHERE project_id = ?")
+            .bind(current.projectId),
+        );
+
+        const number = numberRow?.next ?? 1;
+        const startMs = Date.parse(current.startsAt);
+        const endMs = Date.parse(current.endsAt);
+
+        const duration =
+          Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
+            ? endMs - startMs
+            : 14 * 24 * 60 * 60 * 1000;
+
+        const nextStart = Number.isFinite(endMs) ? new Date(endMs).toISOString() : now;
+
+        const nextEnd = new Date(
+          (Number.isFinite(endMs) ? endMs : Date.parse(now)) + duration,
+        ).toISOString();
+
+        nextCycle = {
+          id: crypto.randomUUID(),
+          projectId: current.projectId,
+          number,
+          name: `${current.name} (next)`,
+          startsAt: nextStart,
+          endsAt: nextEnd,
+          status: "active",
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        statements.push(
+          db
+            .prepare(
+              "INSERT INTO cycles (id, project_id, number, name, starts_at, ends_at, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(
+              nextCycle.id,
+              nextCycle.projectId,
+              nextCycle.number,
+              nextCycle.name,
+              nextCycle.startsAt,
+              nextCycle.endsAt,
+              nextCycle.status,
+              nextCycle.createdAt,
+              nextCycle.updatedAt,
+            ),
+        );
+      }
+
+      const countRow = yield* queryFirst<{ readonly count: number }>(
+        db
+          .prepare(
+            "SELECT COUNT(*) AS count FROM issues WHERE cycle_id = ? AND status NOT IN ('done', 'canceled')",
+          )
+          .bind(current.id),
+      );
+
+      const movedIssueCount = countRow?.count ?? 0;
+
+      statements.push(
+        db
+          .prepare(
+            "UPDATE issues SET cycle_id = ?, revision = revision + 1, updated_at = ? WHERE cycle_id = ? AND status NOT IN ('done', 'canceled')",
+          )
+          .bind(nextCycle.id, now, current.id),
+        db
+          .prepare("UPDATE cycles SET status = 'completed', updated_at = ? WHERE id = ?")
+          .bind(now, current.id),
+      );
+
+      const completedCycle: Cycle = { ...current, status: "completed", updatedAt: now };
+
+      const result: RolloverCycleResult = {
+        cycle: completedCycle,
+        nextCycle,
+        movedIssueCount,
+      };
+
+      const seq = yield* batchWithEvent(db, statements, {
+        projectId: current.projectId,
+        entityType: "cycle",
+        entityId: current.id,
+        action: "rolled_over",
+        payloadJson: JSON.stringify(result),
+        actor,
+        createdAt: now,
+      });
+
+      return { value: result, seq, projectId: current.projectId };
+    });
+
+  const listRelations = (issueId: string): Effect.Effect<IssueRelation[], RepoError> =>
+    Effect.gen(function* () {
+      const issueRow = yield* findIssueRow(issueId);
+
+      if (issueRow === null) {
+        return yield* new NotFoundError({
+          message: `Issue "${issueId}" was not found`,
+          resource: "issue",
+          id: issueId,
+        });
+      }
+
+      const rows = yield* queryAll<IssueRelationRow>(
+        db
+          .prepare(
+            "SELECT * FROM issue_relations WHERE source_issue_id = ? OR target_issue_id = ? ORDER BY created_at ASC",
+          )
+          .bind(issueRow.id, issueRow.id),
+      );
+
+      const relations: IssueRelation[] = [];
+
+      for (const row of rows) {
+        relations.push(relationFromRow(row));
+      }
+
+      return relations;
+    });
+
+  const createRelation = (
+    input: CreateIssueRelationInput,
+    actor: string,
+  ): Effect.Effect<MutationResult<IssueRelation>, RepoError> =>
+    Effect.gen(function* () {
+      const sourceRef = input.sourceIssueId?.trim() ?? "";
+      const targetRef = input.targetIssueId.trim();
+
+      if (sourceRef.length === 0 || targetRef.length === 0) {
+        return yield* new ValidationError({
+          message: "Both source and target issues are required",
+          field: "targetIssueId",
+        });
+      }
+
+      const sourceRow = yield* findIssueRow(sourceRef);
+      const targetRow = yield* findIssueRow(targetRef);
+
+      if (sourceRow === null) {
+        return yield* new NotFoundError({
+          message: `Issue "${sourceRef}" was not found`,
+          resource: "issue",
+          id: sourceRef,
+        });
+      }
+
+      if (targetRow === null) {
+        return yield* new NotFoundError({
+          message: `Issue "${targetRef}" was not found`,
+          resource: "issue",
+          id: targetRef,
+        });
+      }
+
+      if (sourceRow.id === targetRow.id) {
+        return yield* new ValidationError({
+          message: "An issue cannot be related to itself",
+          field: "targetIssueId",
+        });
+      }
+
+      if (sourceRow.project_id !== targetRow.project_id) {
+        return yield* new ValidationError({
+          message: "Related issues must belong to the same project",
+          field: "targetIssueId",
+        });
+      }
+
+      const kind = input.kind ?? "relates_to";
+
+      const existing = yield* queryFirst<IssueRelationRow>(
+        db
+          .prepare(
+            "SELECT * FROM issue_relations WHERE source_issue_id = ? AND target_issue_id = ? AND kind = ? LIMIT 1",
+          )
+          .bind(sourceRow.id, targetRow.id, kind),
+      );
+
+      if (existing !== null) {
+        return yield* new ConflictError({
+          message: "Issue relation already exists",
+          resource: "issue_relation",
+          id: existing.id,
+        });
+      }
+
+      const now = new Date().toISOString();
+
+      const relation: IssueRelation = {
+        id: crypto.randomUUID(),
+        sourceIssueId: sourceRow.id,
+        targetIssueId: targetRow.id,
+        kind,
+        createdAt: now,
+      };
+
+      const statement = db
+        .prepare(
+          "INSERT INTO issue_relations (id, source_issue_id, target_issue_id, kind, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(
+          relation.id,
+          relation.sourceIssueId,
+          relation.targetIssueId,
+          relation.kind,
+          relation.createdAt,
+        );
+
+      const seq = yield* batchWithEvent(db, [statement], {
+        projectId: sourceRow.project_id,
+        entityType: "relation",
+        entityId: relation.id,
+        action: "created",
+        payloadJson: JSON.stringify(relation),
+        actor,
+        createdAt: now,
+      });
+
+      return { value: relation, seq, projectId: sourceRow.project_id };
+    });
+
+  const deleteRelation = (
+    id: string,
+    actor: string,
+  ): Effect.Effect<MutationResult<IssueRelation>, RepoError> =>
+    Effect.gen(function* () {
+      const row = yield* queryFirst<IssueRelationRow>(
+        db.prepare("SELECT * FROM issue_relations WHERE id = ? LIMIT 1").bind(id),
+      );
+
+      if (row === null) {
+        return yield* new NotFoundError({
+          message: `Issue relation "${id}" was not found`,
+          resource: "issue_relation",
+          id,
+        });
+      }
+
+      const relation = relationFromRow(row);
+      const sourceRow = yield* findIssueRowById(relation.sourceIssueId);
+      const projectId = sourceRow?.project_id ?? null;
+      const now = new Date().toISOString();
+      const statement = db.prepare("DELETE FROM issue_relations WHERE id = ?").bind(relation.id);
+
+      const seq = yield* batchWithEvent(db, [statement], {
+        projectId,
+        entityType: "relation",
+        entityId: relation.id,
+        action: "deleted",
+        payloadJson: JSON.stringify(relation),
+        actor,
+        createdAt: now,
+      });
+
+      return { value: relation, seq, projectId };
+    });
+
+  const listInbox = (filter?: InboxFilter): Effect.Effect<InboxItem[], RepoError> =>
+    Effect.gen(function* () {
+      const projectId = yield* resolveProjectId(filter?.projectId);
+      const conditions: string[] = [];
+      const bindings: Array<string | number | null> = [];
+
+      if (projectId !== undefined) {
+        conditions.push("(project_id = ? OR project_id IS NULL)");
+        bindings.push(projectId);
+      }
+
+      if (filter?.unreadOnly === true) {
+        conditions.push("read_at IS NULL");
+      }
+
+      const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
+
+      const rows = yield* queryAll<InboxItemRow>(
+        db
+          .prepare(`SELECT * FROM inbox_items${whereClause} ORDER BY created_at DESC, rowid DESC`)
+          .bind(...bindings),
+      );
+
+      const items: InboxItem[] = [];
+
+      for (const row of rows) {
+        items.push(inboxItemFromRow(row));
+      }
+
+      return items;
+    });
+
+  const createInboxItem = (
+    input: CreateInboxItemInput,
+    actor: string,
+  ): Effect.Effect<MutationResult<InboxItem>, RepoError> =>
+    Effect.gen(function* () {
+      const title = input.title.trim();
+
+      if (title.length === 0) {
+        return yield* new ValidationError({ message: "Inbox title is required", field: "title" });
+      }
+
+      const now = new Date().toISOString();
+
+      const item: InboxItem = {
+        id: crypto.randomUUID(),
+        projectId: input.projectId,
+        kind: input.kind,
+        title,
+        body: input.body ?? "",
+        entityType: input.entityType,
+        entityId: input.entityId,
+        readAt: null,
+        createdAt: now,
+      };
+
+      const statement = db
+        .prepare(
+          "INSERT INTO inbox_items (id, project_id, kind, title, body, entity_type, entity_id, read_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(
+          item.id,
+          item.projectId,
+          item.kind,
+          item.title,
+          item.body,
+          item.entityType,
+          item.entityId,
+          item.readAt,
+          item.createdAt,
+        );
+
+      const seq = yield* batchWithEvent(db, [statement], {
+        projectId: item.projectId,
+        entityType: "inbox",
+        entityId: item.id,
+        action: "created",
+        payloadJson: JSON.stringify(item),
+        actor,
+        createdAt: now,
+      });
+
+      return { value: item, seq, projectId: item.projectId };
+    });
+
+  const markInboxRead = (
+    id: string,
+    actor: string,
+  ): Effect.Effect<MutationResult<InboxItem>, RepoError> =>
+    Effect.gen(function* () {
+      const row = yield* queryFirst<InboxItemRow>(
+        db.prepare("SELECT * FROM inbox_items WHERE id = ? LIMIT 1").bind(id),
+      );
+
+      if (row === null) {
+        return yield* new NotFoundError({
+          message: `Inbox item "${id}" was not found`,
+          resource: "inbox_item",
+          id,
+        });
+      }
+
+      const current = inboxItemFromRow(row);
+
+      if (current.readAt !== null) {
+        return { value: current, seq: 0, projectId: current.projectId };
+      }
+
+      const now = new Date().toISOString();
+      const next: InboxItem = { ...current, readAt: now };
+
+      const statement = db
+        .prepare("UPDATE inbox_items SET read_at = ? WHERE id = ?")
+        .bind(now, next.id);
+
+      const seq = yield* batchWithEvent(db, [statement], {
+        projectId: next.projectId,
+        entityType: "inbox",
+        entityId: next.id,
+        action: "read",
+        payloadJson: JSON.stringify(next),
+        actor,
+        createdAt: now,
+      });
+
+      return { value: next, seq, projectId: next.projectId };
+    });
+
+  const markAllInboxRead = (
+    projectIdInput: string | undefined,
+    actor: string,
+  ): Effect.Effect<MutationResult<number>, RepoError> =>
+    Effect.gen(function* () {
+      const projectId = yield* resolveProjectId(projectIdInput);
+      const conditions = ["read_at IS NULL"];
+      const bindings: Array<string | number | null> = [];
+
+      if (projectId !== undefined) {
+        conditions.push("(project_id = ? OR project_id IS NULL)");
+        bindings.push(projectId);
+      }
+
+      const whereClause = ` WHERE ${conditions.join(" AND ")}`;
+
+      const countRow = yield* queryFirst<{ readonly count: number }>(
+        db.prepare(`SELECT COUNT(*) AS count FROM inbox_items${whereClause}`).bind(...bindings),
+      );
+
+      const count = countRow?.count ?? 0;
+
+      if (count === 0) {
+        return { value: 0, seq: 0, projectId: projectId ?? null };
+      }
+
+      const now = new Date().toISOString();
+
+      const statement = db
+        .prepare(`UPDATE inbox_items SET read_at = ?${whereClause}`)
+        .bind(now, ...bindings);
+
+      const seq = yield* batchWithEvent(db, [statement], {
+        projectId: projectId ?? null,
+        entityType: "inbox",
+        entityId: "all",
+        action: "read_all",
+        payloadJson: JSON.stringify({ updated: count, readAt: now }),
+        actor,
+        createdAt: now,
+      });
+
+      return { value: count, seq, projectId: projectId ?? null };
+    });
+
+  const deleteInboxItem = (
+    id: string,
+    actor: string,
+  ): Effect.Effect<MutationResult<InboxItem>, RepoError> =>
+    Effect.gen(function* () {
+      const row = yield* queryFirst<InboxItemRow>(
+        db.prepare("SELECT * FROM inbox_items WHERE id = ? LIMIT 1").bind(id),
+      );
+
+      if (row === null) {
+        return yield* new NotFoundError({
+          message: `Inbox item "${id}" was not found`,
+          resource: "inbox_item",
+          id,
+        });
+      }
+
+      const item = inboxItemFromRow(row);
+      const now = new Date().toISOString();
+      const statement = db.prepare("DELETE FROM inbox_items WHERE id = ?").bind(item.id);
+
+      const seq = yield* batchWithEvent(db, [statement], {
+        projectId: item.projectId,
+        entityType: "inbox",
+        entityId: item.id,
+        action: "deleted",
+        payloadJson: JSON.stringify(item),
+        actor,
+        createdAt: now,
+      });
+
+      return { value: item, seq, projectId: item.projectId };
+    });
+
+  const buildFtsMatchQuery = (query: string): string => {
+    const tokens = query.match(/[A-Za-z0-9_]+/gu) ?? [];
+    const terms: string[] = [];
+
+    for (const token of tokens.slice(0, 12)) {
+      const escaped = token.replaceAll('"', '""');
+
+      if (escaped.length > 0) {
+        terms.push(`"${escaped}"*`);
+      }
+    }
+
+    return terms.join(" AND ");
+  };
+
+  const truncateSnippet = (text: string, query: string): string => {
+    const trimmed = text.trim();
+
+    if (trimmed.length <= 240) {
+      return trimmed;
+    }
+
+    const lower = trimmed.toLowerCase();
+    const index = lower.indexOf(query.toLowerCase());
+
+    if (index < 0) {
+      return `${trimmed.slice(0, 237)}...`;
+    }
+
+    const start = Math.max(0, index - 80);
+    const end = Math.min(trimmed.length, index + query.length + 140);
+    const prefix = start > 0 ? "..." : "";
+    const suffix = end < trimmed.length ? "..." : "";
+
+    return `${prefix}${trimmed.slice(start, end)}${suffix}`;
+  };
+
+  const snippetForBody = (title: string, bodyMd: string, query: string): string => {
+    if (bodyMd.toLowerCase().includes(query.toLowerCase())) {
+      return truncateSnippet(bodyMd, query);
+    }
+
+    return title;
+  };
+
+  const enrichFtsHits = (rows: SearchRow[]): Effect.Effect<SearchHit[], RepoError> =>
+    Effect.gen(function* () {
+      const hits: SearchHit[] = [];
+
+      for (const row of rows) {
+        let identifier: string | null = null;
+
+        if (row.entity_type === "issue") {
+          const issue = yield* queryFirst<{ readonly identifier: string }>(
+            db.prepare("SELECT identifier FROM issues WHERE id = ? LIMIT 1").bind(row.entity_id),
+          );
+
+          identifier = issue?.identifier ?? null;
+        } else if (row.entity_type === "comment") {
+          const comment = yield* queryFirst<{ readonly identifier: string }>(
+            db
+              .prepare(
+                "SELECT i.identifier AS identifier FROM issue_comments c INNER JOIN issues i ON i.id = c.issue_id WHERE c.id = ? LIMIT 1",
+              )
+              .bind(row.entity_id),
+          );
+
+          identifier = comment?.identifier ?? null;
+        }
+
+        hits.push({
+          entityType: parseSearchEntityType(row.entity_type),
+          entityId: row.entity_id,
+          projectId: row.project_id,
+          title: row.title,
+          snippet: row.snippet ?? "",
+          identifier,
+        });
+      }
+
+      return hits;
+    });
+
+  const searchWorkspace = (
+    rawQuery: string,
+    projectIdInput?: string,
+    limit?: number,
+  ): Effect.Effect<SearchHit[], RepoError> =>
+    Effect.gen(function* () {
+      const query = rawQuery.trim();
+      const projectId = yield* resolveProjectId(projectIdInput);
+
+      const maxResults =
+        limit !== undefined && Number.isFinite(limit) && limit > 0
+          ? Math.min(Math.floor(limit), 100)
+          : 25;
+
+      if (query.length === 0) {
+        return [];
+      }
+
+      const matchQuery = buildFtsMatchQuery(query);
+
+      if (matchQuery.length > 0) {
+        const conditions = ["search_fts MATCH ?"];
+        const bindings: Array<string | number | null> = [matchQuery];
+
+        if (projectId !== undefined) {
+          conditions.push("project_id = ?");
+          bindings.push(projectId);
+        }
+
+        bindings.push(maxResults);
+
+        const ftsRows = yield* queryAll<SearchRow>(
+          db
+            .prepare(
+              `SELECT entity_type, entity_id, project_id, title, snippet(search_fts, 4, '', '', '...', 16) AS snippet FROM search_fts WHERE ${conditions.join(" AND ")} ORDER BY bm25(search_fts) LIMIT ?`,
+            )
+            .bind(...bindings),
+        ).pipe(Effect.catch(() => Effect.succeed([])));
+
+        if (ftsRows.length > 0) {
+          return yield* enrichFtsHits(ftsRows);
+        }
+      }
+
+      const hits: SearchHit[] = [];
+      const lowerQuery = query.toLowerCase();
+
+      const issueConditions = [
+        "(instr(lower(title), ?) > 0 OR instr(lower(body_md), ?) > 0 OR instr(lower(identifier), ?) > 0)",
+      ];
+
+      const issueBindings: Array<string | number | null> = [lowerQuery, lowerQuery, lowerQuery];
+
+      if (projectId !== undefined) {
+        issueConditions.push("project_id = ?");
+        issueBindings.push(projectId);
+      }
+
+      issueBindings.push(maxResults);
+
+      const issueRows = yield* queryAll<{
+        readonly id: string;
+        readonly project_id: string;
+        readonly identifier: string;
+        readonly title: string;
+        readonly body_md: string;
+      }>(
+        db
+          .prepare(
+            `SELECT id, project_id, identifier, title, body_md FROM issues WHERE ${issueConditions.join(" AND ")} ORDER BY updated_at DESC LIMIT ?`,
+          )
+          .bind(...issueBindings),
+      );
+
+      for (const row of issueRows) {
+        hits.push({
+          entityType: "issue",
+          entityId: row.id,
+          projectId: row.project_id,
+          title: row.title,
+          snippet: snippetForBody(row.title, row.body_md, query),
+          identifier: row.identifier,
+        });
+      }
+
+      const commentConditions = [
+        "(instr(lower(c.body_md), ?) > 0 OR instr(lower(i.title), ?) > 0 OR instr(lower(i.identifier), ?) > 0)",
+      ];
+
+      const commentBindings: Array<string | number | null> = [lowerQuery, lowerQuery, lowerQuery];
+
+      if (projectId !== undefined) {
+        commentConditions.push("i.project_id = ?");
+        commentBindings.push(projectId);
+      }
+
+      commentBindings.push(maxResults);
+
+      const commentRows = yield* queryAll<{
+        readonly id: string;
+        readonly project_id: string;
+        readonly identifier: string;
+        readonly body_md: string;
+      }>(
+        db
+          .prepare(
+            `SELECT c.id AS id, i.project_id AS project_id, i.identifier AS identifier, c.body_md AS body_md FROM issue_comments c INNER JOIN issues i ON i.id = c.issue_id WHERE ${commentConditions.join(" AND ")} ORDER BY c.created_at DESC LIMIT ?`,
+          )
+          .bind(...commentBindings),
+      );
+
+      for (const row of commentRows) {
+        hits.push({
+          entityType: "comment",
+          entityId: row.id,
+          projectId: row.project_id,
+          title: `Comment on ${row.identifier}`,
+          snippet: truncateSnippet(row.body_md, query),
+          identifier: row.identifier,
+        });
+      }
+
+      const documentConditions = ["(instr(lower(title), ?) > 0 OR instr(lower(body_md), ?) > 0)"];
+      const documentBindings: Array<string | number | null> = [lowerQuery, lowerQuery];
+
+      if (projectId !== undefined) {
+        documentConditions.push("project_id = ?");
+        documentBindings.push(projectId);
+      }
+
+      documentBindings.push(maxResults);
+
+      const documentRows = yield* queryAll<{
+        readonly id: string;
+        readonly project_id: string;
+        readonly title: string;
+        readonly body_md: string;
+      }>(
+        db
+          .prepare(
+            `SELECT id, project_id, title, body_md FROM documents WHERE ${documentConditions.join(" AND ")} ORDER BY updated_at DESC LIMIT ?`,
+          )
+          .bind(...documentBindings),
+      );
+
+      for (const row of documentRows) {
+        hits.push({
+          entityType: "document",
+          entityId: row.id,
+          projectId: row.project_id,
+          title: row.title,
+          snippet: snippetForBody(row.title, row.body_md, query),
+          identifier: null,
+        });
+      }
+
+      const prConditions = ["(instr(lower(title), ?) > 0 OR instr(lower(body_md), ?) > 0)"];
+      const prBindings: Array<string | number | null> = [lowerQuery, lowerQuery];
+
+      if (projectId !== undefined) {
+        prConditions.push("project_id = ?");
+        prBindings.push(projectId);
+      }
+
+      prBindings.push(maxResults);
+
+      const prRows = yield* queryAll<{
+        readonly id: string;
+        readonly project_id: string;
+        readonly title: string;
+        readonly body_md: string;
+      }>(
+        db
+          .prepare(
+            `SELECT id, project_id, title, body_md FROM pull_requests WHERE ${prConditions.join(" AND ")} ORDER BY updated_at DESC LIMIT ?`,
+          )
+          .bind(...prBindings),
+      );
+
+      for (const row of prRows) {
+        hits.push({
+          entityType: "pr",
+          entityId: row.id,
+          projectId: row.project_id,
+          title: row.title,
+          snippet: snippetForBody(row.title, row.body_md, query),
+          identifier: null,
+        });
+      }
+
+      return hits.slice(0, maxResults);
     });
 
   const listDocuments = (filter: DocumentFilter): Effect.Effect<Document[], RepoError> =>
@@ -1351,15 +2695,28 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
           document.updatedAt,
         );
 
-      const seq = yield* batchWithEvent(db, [statement], {
-        projectId: document.projectId,
-        entityType: "document",
-        entityId: document.id,
-        action: "created",
-        payloadJson: JSON.stringify(document),
-        actor,
-        createdAt: now,
-      });
+      const seq = yield* batchWithEvent(
+        db,
+        [
+          statement,
+          ...upsertSearchIndex(
+            "document",
+            document.id,
+            document.projectId,
+            document.title,
+            document.bodyMd,
+          ),
+        ],
+        {
+          projectId: document.projectId,
+          entityType: "document",
+          entityId: document.id,
+          action: "created",
+          payloadJson: JSON.stringify(document),
+          actor,
+          createdAt: now,
+        },
+      );
 
       return { value: document, seq, projectId: document.projectId };
     });
@@ -1457,15 +2814,22 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
           next.id,
         );
 
-      const seq = yield* batchWithEvent(db, [statement], {
-        projectId: next.projectId,
-        entityType: "document",
-        entityId: next.id,
-        action: "updated",
-        payloadJson: JSON.stringify(next),
-        actor,
-        createdAt: now,
-      });
+      const seq = yield* batchWithEvent(
+        db,
+        [
+          statement,
+          ...upsertSearchIndex("document", next.id, next.projectId, next.title, next.bodyMd),
+        ],
+        {
+          projectId: next.projectId,
+          entityType: "document",
+          entityId: next.id,
+          action: "updated",
+          payloadJson: JSON.stringify(next),
+          actor,
+          createdAt: now,
+        },
+      );
 
       return { value: next, seq, projectId: next.projectId };
     });
@@ -1518,6 +2882,7 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
       const statements: D1PreparedStatement[] = [
         db.prepare("DELETE FROM document_links WHERE document_id = ?").bind(document.id),
         db.prepare("UPDATE documents SET parent_id = NULL WHERE parent_id = ?").bind(document.id),
+        ...deleteSearchIndex("document", document.id),
         db.prepare("DELETE FROM documents WHERE id = ?").bind(document.id),
       ];
 
@@ -1893,6 +3258,8 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
         );
       }
 
+      statements.push(...upsertSearchIndex("pr", pr.id, pr.projectId, pr.title, pr.bodyMd));
+
       const seq = yield* batchWithEvent(db, statements, {
         projectId: pr.projectId,
         entityType: "pull_request",
@@ -2160,7 +3527,82 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
         events.push(eventFromRow(row));
       }
 
-      return { seq, projects, issues, documents, documentLinks, pullRequests, events };
+      let cycleRows: CycleRow[] = [];
+
+      if (projectFilter === undefined) {
+        cycleRows = yield* queryAll<CycleRow>(
+          db.prepare("SELECT * FROM cycles ORDER BY number DESC"),
+        );
+      } else {
+        cycleRows = yield* queryAll<CycleRow>(
+          db
+            .prepare("SELECT * FROM cycles WHERE project_id = ? ORDER BY number DESC")
+            .bind(projectFilter),
+        );
+      }
+
+      const cycles: Cycle[] = [];
+
+      for (const row of cycleRows) {
+        cycles.push(cycleFromRow(row));
+      }
+
+      let relationRows: IssueRelationRow[] = [];
+
+      if (projectFilter === undefined) {
+        relationRows = yield* queryAll<IssueRelationRow>(
+          db.prepare("SELECT * FROM issue_relations ORDER BY created_at ASC"),
+        );
+      } else {
+        relationRows = yield* queryAll<IssueRelationRow>(
+          db
+            .prepare(
+              "SELECT ir.* FROM issue_relations ir INNER JOIN issues i ON i.id = ir.source_issue_id WHERE i.project_id = ? ORDER BY ir.created_at ASC",
+            )
+            .bind(projectFilter),
+        );
+      }
+
+      const relations: IssueRelation[] = [];
+
+      for (const row of relationRows) {
+        relations.push(relationFromRow(row));
+      }
+
+      let inboxRows: InboxItemRow[] = [];
+
+      if (projectFilter === undefined) {
+        inboxRows = yield* queryAll<InboxItemRow>(
+          db.prepare("SELECT * FROM inbox_items ORDER BY created_at DESC"),
+        );
+      } else {
+        inboxRows = yield* queryAll<InboxItemRow>(
+          db
+            .prepare(
+              "SELECT * FROM inbox_items WHERE project_id = ? OR project_id IS NULL ORDER BY created_at DESC",
+            )
+            .bind(projectFilter),
+        );
+      }
+
+      const inbox: InboxItem[] = [];
+
+      for (const row of inboxRows) {
+        inbox.push(inboxItemFromRow(row));
+      }
+
+      return {
+        seq,
+        projects,
+        issues,
+        documents,
+        documentLinks,
+        pullRequests,
+        events,
+        cycles,
+        relations,
+        inbox,
+      };
     });
 
   const applyTriPush = (
@@ -2249,15 +3691,28 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
               next.id,
             );
 
-          const seq = yield* batchWithEvent(db, [statement], {
-            projectId: next.projectId,
-            entityType: "issue",
-            entityId: next.id,
-            action: "updated",
-            payloadJson: JSON.stringify(next),
-            actor,
-            createdAt: now,
-          });
+          const seq = yield* batchWithEvent(
+            db,
+            [
+              statement,
+              ...upsertSearchIndex(
+                "issue",
+                next.id,
+                next.projectId,
+                next.title,
+                `${next.identifier}\n${next.bodyMd}`,
+              ),
+            ],
+            {
+              projectId: next.projectId,
+              entityType: "issue",
+              entityId: next.id,
+              action: "updated",
+              payloadJson: JSON.stringify(next),
+              actor,
+              createdAt: now,
+            },
+          );
 
           resultIssues.push(next);
 
@@ -2304,6 +3759,8 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
         const created: Issue = {
           id: item.id ?? crypto.randomUUID(),
           projectId: project.id,
+          parentId: null,
+          cycleId: null,
           number,
           identifier,
           title: item.title,
@@ -2339,15 +3796,28 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
             created.updatedAt,
           );
 
-        const seq = yield* batchWithEvent(db, [statement], {
-          projectId: created.projectId,
-          entityType: "issue",
-          entityId: created.id,
-          action: "created",
-          payloadJson: JSON.stringify(created),
-          actor,
-          createdAt: now,
-        });
+        const seq = yield* batchWithEvent(
+          db,
+          [
+            statement,
+            ...upsertSearchIndex(
+              "issue",
+              created.id,
+              created.projectId,
+              created.title,
+              `${created.identifier}\n${created.bodyMd}`,
+            ),
+          ],
+          {
+            projectId: created.projectId,
+            entityType: "issue",
+            entityId: created.id,
+            action: "created",
+            payloadJson: JSON.stringify(created),
+            actor,
+            createdAt: now,
+          },
+        );
 
         resultIssues.push(created);
 
@@ -2407,15 +3877,22 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
               next.id,
             );
 
-          const seq = yield* batchWithEvent(db, [statement], {
-            projectId: next.projectId,
-            entityType: "document",
-            entityId: next.id,
-            action: "updated",
-            payloadJson: JSON.stringify(next),
-            actor,
-            createdAt: now,
-          });
+          const seq = yield* batchWithEvent(
+            db,
+            [
+              statement,
+              ...upsertSearchIndex("document", next.id, next.projectId, next.title, next.bodyMd),
+            ],
+            {
+              projectId: next.projectId,
+              entityType: "document",
+              entityId: next.id,
+              action: "updated",
+              payloadJson: JSON.stringify(next),
+              actor,
+              createdAt: now,
+            },
+          );
 
           resultDocuments.push(next);
 
@@ -2464,15 +3941,28 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
             created.updatedAt,
           );
 
-        const seq = yield* batchWithEvent(db, [statement], {
-          projectId: created.projectId,
-          entityType: "document",
-          entityId: created.id,
-          action: "created",
-          payloadJson: JSON.stringify(created),
-          actor,
-          createdAt: now,
-        });
+        const seq = yield* batchWithEvent(
+          db,
+          [
+            statement,
+            ...upsertSearchIndex(
+              "document",
+              created.id,
+              created.projectId,
+              created.title,
+              created.bodyMd,
+            ),
+          ],
+          {
+            projectId: created.projectId,
+            entityType: "document",
+            entityId: created.id,
+            action: "created",
+            payloadJson: JSON.stringify(created),
+            actor,
+            createdAt: now,
+          },
+        );
 
         resultDocuments.push(created);
 
@@ -2600,6 +4090,21 @@ export const triRepoForDb = (db: D1Database): TriRepoService => {
     updateIssue,
     deleteIssue,
     addComment,
+    listCycles,
+    getCycle,
+    createCycle,
+    updateCycle,
+    deleteCycle,
+    rolloverCycle,
+    listRelations,
+    createRelation,
+    deleteRelation,
+    listInbox,
+    createInboxItem,
+    markInboxRead,
+    markAllInboxRead,
+    deleteInboxItem,
+    searchWorkspace,
     listDocuments,
     listProjectDocumentBlobKeys,
     getDocument,

@@ -2,13 +2,18 @@ import { Schema } from "effect";
 
 import {
   ApiTokenInfo,
+  Cycle,
+  CycleStatus,
   Document,
   DocumentFormat,
   DocumentLink,
   EntityType,
+  InboxItem,
   Issue,
   IssueComment,
   IssuePriority,
+  IssueRelation,
+  IssueRelationKind,
   IssueStatus,
   PrCheckRun,
   PrDiffFile,
@@ -43,6 +48,8 @@ export const CreateIssueInput = Schema.Struct({
   status: Schema.optionalKey(IssueStatus),
   priority: Schema.optionalKey(IssuePriority),
   labels: Schema.optionalKey(Schema.Array(Schema.String)),
+  parentId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  cycleId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   githubIssueNumber: Schema.optionalKey(Schema.NullOr(Schema.Number)),
   githubSyncEnabled: Schema.optionalKey(Schema.Boolean),
 });
@@ -55,12 +62,47 @@ export const UpdateIssueInput = Schema.Struct({
   status: Schema.optionalKey(IssueStatus),
   priority: Schema.optionalKey(IssuePriority),
   labels: Schema.optionalKey(Schema.Array(Schema.String)),
+  parentId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  cycleId: Schema.optionalKey(Schema.NullOr(Schema.String)),
   githubIssueNumber: Schema.optionalKey(Schema.NullOr(Schema.Number)),
   githubSyncEnabled: Schema.optionalKey(Schema.Boolean),
   revision: Schema.optionalKey(Schema.Number),
 });
 
 export type UpdateIssueInput = Schema.Schema.Type<typeof UpdateIssueInput>;
+
+export const CreateCycleInput = Schema.Struct({
+  projectId: Schema.String,
+  name: Schema.String,
+  startsAt: Schema.String,
+  endsAt: Schema.String,
+  status: Schema.optionalKey(CycleStatus),
+});
+
+export type CreateCycleInput = Schema.Schema.Type<typeof CreateCycleInput>;
+
+export const UpdateCycleInput = Schema.Struct({
+  name: Schema.optionalKey(Schema.String),
+  startsAt: Schema.optionalKey(Schema.String),
+  endsAt: Schema.optionalKey(Schema.String),
+  status: Schema.optionalKey(CycleStatus),
+});
+
+export type UpdateCycleInput = Schema.Schema.Type<typeof UpdateCycleInput>;
+
+export const RolloverCycleInput = Schema.Struct({
+  nextCycleId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+
+export type RolloverCycleInput = Schema.Schema.Type<typeof RolloverCycleInput>;
+
+export const CreateIssueRelationInput = Schema.Struct({
+  sourceIssueId: Schema.optionalKey(Schema.String),
+  targetIssueId: Schema.String,
+  kind: Schema.optionalKey(IssueRelationKind),
+});
+
+export type CreateIssueRelationInput = Schema.Schema.Type<typeof CreateIssueRelationInput>;
 
 export const CreateCommentInput = Schema.Struct({
   issueId: Schema.String,
@@ -155,6 +197,9 @@ export const SyncResponse = Schema.Struct({
   documentLinks: Schema.Array(DocumentLink),
   pullRequests: Schema.Array(PullRequest),
   events: Schema.Array(TriEvent),
+  cycles: Schema.Array(Cycle),
+  relations: Schema.Array(IssueRelation),
+  inbox: Schema.Array(InboxItem),
 });
 
 export type SyncResponse = Schema.Schema.Type<typeof SyncResponse>;

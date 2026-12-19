@@ -472,6 +472,7 @@ export function IssuesView({
               onClose={() => onSelectIssue(null)}
               onOpenPr={onOpenPr}
               onOpenDocument={onOpenDocument}
+              onOpenIssue={handleSelectIssue}
             />
           </aside>
         </>

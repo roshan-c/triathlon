@@ -110,3 +110,21 @@ pub static ICON_GLOBE: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.2" fill="none"/><ellipse cx="8" cy="8" rx="2.5" ry="5.5" stroke="currentColor" stroke-width="1.1" fill="none"/><path d="M2.7 8H13.3" stroke="currentColor" stroke-width="1.1"/>"#,
 };
+
+pub static ICON_SEARCH: Icon = Icon {
+    name: "tri-search",
+    view: 16.0,
+    body: r#"<circle cx="7" cy="7" r="4.2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M10.2 10.2L13.5 13.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+pub static ICON_INBOX: Icon = Icon {
+    name: "tri-inbox",
+    view: 16.0,
+    body: r#"<path d="M2.8 9.2L4.2 3.8H11.8L13.2 9.2V12.2H2.8V9.2Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" fill="none"/><path d="M2.8 9.2H6.2L6.8 10.7H9.2L9.8 9.2H13.2" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static ICON_LINK: Icon = Icon {
+    name: "tri-link",
+    view: 16.0,
+    body: r#"<path d="M6.6 9.4L9.4 6.6M7.3 4.7L8.7 3.3C9.6 2.4 11.1 2.4 12 3.3C12.9 4.2 12.9 5.7 12 6.6L10.6 8M8.7 11.3L7.3 12.7C6.4 13.6 4.9 13.6 4 12.7C3.1 11.8 3.1 10.3 4 9.4L5.4 8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};

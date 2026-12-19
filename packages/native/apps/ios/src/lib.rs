@@ -60,6 +60,7 @@ mod tests {
         rt.frame(0.0);
 
         assert!(rt.find("tab-issues").is_some());
+        assert!(rt.find("tab-inbox").is_some());
         assert!(rt.find("tab-docs").is_some());
         assert!(rt.find("tab-prs").is_some());
         assert!(rt.find("iss-iss-1").is_some());
@@ -132,6 +133,12 @@ mod tests {
 
         // Step across tabs and open/pop a detail view via gesture helpers
         assert!(rt.state.step_view(1));
+        assert_eq!(rt.state.view, View::Inbox);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("sw-inbox-inb-1").is_some());
+
+        assert!(rt.state.step_view(1));
         assert_eq!(rt.state.view, View::Documents);
         rt.invalidate();
         rt.frame(1.0 / 60.0);
@@ -146,5 +153,103 @@ mod tests {
         rt.invalidate();
         rt.frame(1.0 / 60.0);
         assert!(rt.find("sw-pr-pr-1").is_some());
+    }
+
+    #[test]
+    fn ios_inbox_tab_renders_unread_dot_and_opens_linked_issue() {
+        let mut state = AppState::new();
+        state.apply_demo_scene();
+        assert_eq!(state.unread_inbox_count(), 2);
+        state.set_view(View::Inbox);
+
+        let mut rt = Runtime::new(state, view::view, (393.0, 852.0), Env::new(true, 3.0));
+        rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+        rt.frame(0.0);
+
+        assert!(rt.find("tab-inbox").is_some());
+        assert!(rt.find("tab-inbox-dot").is_some());
+        assert!(rt.find("inbox-inb-1").is_some());
+        assert!(rt.find("inbox-mark-all").is_some());
+
+        let (x, y) = rt.find("inbox-inb-1").expect("inbox row present");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.view, View::Issues);
+        assert_eq!(rt.state.selected_issue_id.as_deref(), Some("iss-1"));
+        assert!(
+            rt.state
+                .inbox
+                .iter()
+                .find(|item| item.id == "inb-1")
+                .and_then(|item| item.read_at.as_ref())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn ios_quick_jump_modal_filters_local_items_and_navigates() {
+        let mut state = AppState::new();
+        state.apply_demo_scene();
+        state.open_quick_jump();
+
+        let mut rt = Runtime::new(state, view::view, (393.0, 852.0), Env::new(true, 3.0));
+        rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+        rt.frame(0.0);
+
+        assert!(rt.find("quick-jump-modal").is_some());
+        assert!(rt.find("quick-jump-input").is_some());
+
+        rt.state.quick_jump_query = rune::TextEdit::new("Unified");
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("qj-issue-iss-1").is_some());
+
+        let (x, y) = rt.find("qj-issue-iss-1").expect("quick jump issue result");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert!(!rt.state.quick_jump_open);
+        assert_eq!(rt.state.view, View::Issues);
+        assert_eq!(rt.state.selected_issue_id.as_deref(), Some("iss-1"));
+    }
+
+    #[test]
+    fn ios_issues_list_groups_by_status_when_unfiltered() {
+        let mut state = AppState::new();
+        state.apply_demo_scene();
+
+        let mut rt = Runtime::new(state, view::view, (393.0, 852.0), Env::new(true, 3.0));
+        rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+        rt.frame(0.0);
+
+        assert!(rt.find("grp-in_progress").is_some());
+        assert!(rt.find("grp-todo").is_some());
+        assert!(rt.find("grp-done").is_some());
+
+        rt.state.status_filter = Some("done".to_owned());
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("grp-done").is_none());
+        assert!(rt.find("iss-iss-2").is_some());
+    }
+
+    #[test]
+    fn ios_issue_detail_shows_cycle_sub_issues_relations_and_share() {
+        let mut state = AppState::new();
+        state.apply_demo_scene();
+        state.selected_issue_id = Some("iss-1".to_owned());
+        let mut rt = Runtime::new(state, view::view, (393.0, 852.0), Env::new(true, 3.0));
+        rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+        rt.frame(0.0);
+
+        assert!(rt.find("cycle-chip").is_some());
+        assert!(rt.find("sub-issues").is_some());
+        assert!(rt.find("sub-issue-iss-4").is_some());
+        assert!(rt.find("relations").is_some());
+        assert!(rt.find("rel-rel-1").is_some());
+        assert!(rt.find("nav-share").is_some());
     }
 }

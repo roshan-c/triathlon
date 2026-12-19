@@ -2,23 +2,28 @@ import { Effect, Schema } from "effect";
 
 import {
   AuthMeResponse,
+  Cycle,
   Document,
+  InboxItem,
   Issue,
   IssueComment,
   IssueDetailResponse,
   PrDetailResponse,
   Project,
   PullRequest,
+  SearchHit,
   SyncResponse,
   TriPushResponse,
 } from "@triathlon/protocol";
 import type {
   CreateCommentInput,
+  CreateCycleInput,
   CreateDocumentInput,
   CreateIssueInput,
   CreateProjectInput,
   IssueStatus,
   PrState,
+  RolloverCycleInput,
   TriPushRequest,
   UpdateDocumentInput,
   UpdateIssueInput,
@@ -70,6 +75,38 @@ const PrDetailJsonSchema = Schema.fromJsonString(PrDetailResponse);
 const SyncJsonSchema = Schema.fromJsonString(SyncResponse);
 
 const PushJsonSchema = Schema.fromJsonString(TriPushResponse);
+
+const SearchHitsJsonSchema = Schema.fromJsonString(Schema.Array(SearchHit));
+
+const CyclesJsonSchema = Schema.fromJsonString(Schema.Array(Cycle));
+
+const CycleJsonSchema = Schema.fromJsonString(Cycle);
+
+const CycleRolloverResult = Schema.Struct({
+  cycle: Cycle,
+  nextCycle: Cycle,
+  movedIssueCount: Schema.Number,
+});
+
+const CycleRolloverJsonSchema = Schema.fromJsonString(CycleRolloverResult);
+
+const InboxItemsJsonSchema = Schema.fromJsonString(Schema.Array(InboxItem));
+
+const InboxItemJsonSchema = Schema.fromJsonString(InboxItem);
+
+const InboxReadAllJsonSchema = Schema.fromJsonString(
+  Schema.Struct({
+    ok: Schema.Boolean,
+    updated: Schema.Number,
+  }),
+);
+
+export type CycleRolloverResult = Schema.Schema.Type<typeof CycleRolloverResult>;
+
+export interface InboxReadAllResult {
+  readonly ok: boolean;
+  readonly updated: number;
+}
 
 function trimTrailingSlashes(url: string): string {
   return url.replace(/\/+$/u, "");
@@ -460,6 +497,120 @@ export class TriClient {
       return yield* decodeResponse(
         Schema.decodeUnknownEffect(PrDetailJsonSchema)(text),
         "GET",
+        path,
+      );
+    });
+  }
+
+  search(
+    query: string,
+    projectId?: string,
+    limit?: number,
+  ): Effect.Effect<readonly SearchHit[], TriApiError> {
+    const path = withQuery("/api/search", [
+      ["q", query],
+      ["projectId", projectId],
+      ["limit", limit],
+    ]);
+
+    const textEffect = this.requestText("GET", path);
+
+    return Effect.gen(function* () {
+      const text = yield* textEffect;
+
+      return yield* decodeResponse(
+        Schema.decodeUnknownEffect(SearchHitsJsonSchema)(text),
+        "GET",
+        path,
+      );
+    });
+  }
+
+  listCycles(projectId?: string): Effect.Effect<readonly Cycle[], TriApiError> {
+    const path = withQuery("/api/cycles", [["projectId", projectId]]);
+    const textEffect = this.requestText("GET", path);
+
+    return Effect.gen(function* () {
+      const text = yield* textEffect;
+
+      return yield* decodeResponse(Schema.decodeUnknownEffect(CyclesJsonSchema)(text), "GET", path);
+    });
+  }
+
+  createCycle(input: CreateCycleInput): Effect.Effect<Cycle, TriApiError> {
+    const path = "/api/cycles";
+    const textEffect = this.requestText("POST", path, JSON.stringify(input));
+
+    return Effect.gen(function* () {
+      const text = yield* textEffect;
+
+      return yield* decodeResponse(Schema.decodeUnknownEffect(CycleJsonSchema)(text), "POST", path);
+    });
+  }
+
+  rolloverCycle(id: string, nextCycleId?: string): Effect.Effect<CycleRolloverResult, TriApiError> {
+    const path = `/api/cycles/${encodeURIComponent(id)}/rollover`;
+    const input: RolloverCycleInput = nextCycleId === undefined ? {} : { nextCycleId };
+    const textEffect = this.requestText("POST", path, JSON.stringify(input));
+
+    return Effect.gen(function* () {
+      const text = yield* textEffect;
+
+      return yield* decodeResponse(
+        Schema.decodeUnknownEffect(CycleRolloverJsonSchema)(text),
+        "POST",
+        path,
+      );
+    });
+  }
+
+  listInbox(
+    projectId?: string,
+    unreadOnly?: boolean,
+  ): Effect.Effect<readonly InboxItem[], TriApiError> {
+    const path = withQuery("/api/inbox", [
+      ["projectId", projectId],
+      ["unreadOnly", unreadOnly === true ? "true" : undefined],
+    ]);
+
+    const textEffect = this.requestText("GET", path);
+
+    return Effect.gen(function* () {
+      const text = yield* textEffect;
+
+      return yield* decodeResponse(
+        Schema.decodeUnknownEffect(InboxItemsJsonSchema)(text),
+        "GET",
+        path,
+      );
+    });
+  }
+
+  markInboxRead(id: string): Effect.Effect<InboxItem, TriApiError> {
+    const path = `/api/inbox/${encodeURIComponent(id)}/read`;
+    const textEffect = this.requestText("POST", path);
+
+    return Effect.gen(function* () {
+      const text = yield* textEffect;
+
+      return yield* decodeResponse(
+        Schema.decodeUnknownEffect(InboxItemJsonSchema)(text),
+        "POST",
+        path,
+      );
+    });
+  }
+
+  markAllInboxRead(projectId?: string): Effect.Effect<InboxReadAllResult, TriApiError> {
+    const path = withQuery("/api/inbox/read-all", [["projectId", projectId]]);
+    const textEffect = this.requestText("POST", path);
+
+    return Effect.gen(function* () {
+      const text = yield* textEffect;
+
+      return yield* decodeResponse(
+        Schema.decodeUnknownEffect(InboxReadAllJsonSchema)(text),
+        "POST",
         path,
       );
     });

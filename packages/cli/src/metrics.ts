@@ -28,6 +28,7 @@ const EventPayloadSchema = Schema.Struct({
   oldStatus: Schema.optionalKey(Schema.String),
   identifier: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(Schema.String),
+  cycleId: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 
 type EventPayload = Schema.Schema.Type<typeof EventPayloadSchema>;
@@ -39,6 +40,7 @@ export interface MetricsIssueSnapshot {
   readonly identifier: string;
   readonly title: string;
   readonly status: IssueStatus;
+  readonly cycleId?: string | null;
 }
 
 export interface MetricsOptions {
@@ -57,6 +59,7 @@ export interface IssueMetricRow {
   readonly leadTimeDays: number | null;
   readonly cycleTimeDays: number | null;
   readonly reopened: boolean;
+  readonly cycleId: string | null;
 }
 
 export interface StatusCountRow {
@@ -67,6 +70,12 @@ export interface StatusCountRow {
 export interface ThroughputWeekRow {
   readonly weekStart: string;
   readonly completed: number;
+}
+
+export interface CycleProgressRow {
+  readonly cycleId: string;
+  readonly completed: number;
+  readonly total: number;
 }
 
 export interface LocalMetricsReport {
@@ -80,6 +89,9 @@ export interface LocalMetricsReport {
   readonly cycleTimeMedianDays: number | null;
   readonly cycleTimeP85Days: number | null;
   readonly throughputPerWeek: number;
+  readonly cycleCount: number;
+  readonly cycleVelocity: number | null;
+  readonly cycleProgress: ReadonlyArray<CycleProgressRow>;
   readonly statusBreakdown: ReadonlyArray<StatusCountRow>;
   readonly throughputByWeek: ReadonlyArray<ThroughputWeekRow>;
   readonly issues: ReadonlyArray<IssueMetricRow>;
@@ -96,6 +108,7 @@ interface IssueTimelineState {
   firstStartedMs: number | null;
   completedAtMs: number | null;
   lastEventMs: number | null;
+  cycleId: string | null;
   reopened: boolean;
   everDone: boolean;
 }
@@ -260,6 +273,7 @@ function createTimelineState(id: string): IssueTimelineState {
     firstStartedMs: null,
     completedAtMs: null,
     lastEventMs: null,
+    cycleId: null,
     reopened: false,
     everDone: false,
   };
@@ -283,6 +297,7 @@ function buildMetricRow(
 ): RawMetricRow {
   const finalStatus = snapshot?.status ?? state.status;
   const completedAtMs = finalStatus === "done" ? resolveCompletedMs(state) : null;
+  const cycleId = snapshot?.cycleId === undefined ? state.cycleId : snapshot.cycleId;
   let leadDaysRaw: number | null = null;
   let cycleDaysRaw: number | null = null;
 
@@ -305,6 +320,7 @@ function buildMetricRow(
     leadTimeDays: roundNullable(leadDaysRaw),
     cycleTimeDays: roundNullable(cycleDaysRaw),
     reopened: state.reopened,
+    cycleId,
   };
 
   return { row, leadDaysRaw, cycleDaysRaw };
@@ -359,6 +375,10 @@ function processIssueEvents(events: ReadonlyArray<TriEvent>): ProcessedIssueEven
 
     if (payload.title !== undefined) {
       state.title = payload.title;
+    }
+
+    if (payload.cycleId !== undefined) {
+      state.cycleId = payload.cycleId;
     }
 
     if (state.createdMs === null) {
@@ -495,6 +515,46 @@ export function computeMetrics(
     statusBreakdown.push({ status, count });
   }
 
+  const cycleProgressMap = new Map<string, { completed: number; total: number }>();
+
+  for (const row of rows) {
+    if (row.cycleId === null) {
+      continue;
+    }
+
+    const entry = cycleProgressMap.get(row.cycleId) ?? { completed: 0, total: 0 };
+
+    entry.total += 1;
+
+    if (row.status === "done") {
+      entry.completed += 1;
+    }
+
+    cycleProgressMap.set(row.cycleId, entry);
+  }
+
+  const cycleProgress: CycleProgressRow[] = [];
+  const cycleKeys = [...cycleProgressMap.keys()].sort((left, right) => left.localeCompare(right));
+  let cycleCompletedTotal = 0;
+
+  for (const cycleId of cycleKeys) {
+    const entry = cycleProgressMap.get(cycleId);
+
+    if (entry === undefined) {
+      continue;
+    }
+
+    cycleProgress.push({
+      cycleId,
+      completed: entry.completed,
+      total: entry.total,
+    });
+    cycleCompletedTotal += entry.completed;
+  }
+
+  const cycleCount = cycleProgress.length;
+  const cycleVelocity = cycleCount > 0 ? round1(cycleCompletedTotal / cycleCount) : null;
+
   const weekEntries = [...weekCounts.entries()].sort((left, right) =>
     left[0].localeCompare(right[0]),
   );
@@ -525,6 +585,9 @@ export function computeMetrics(
     cycleTimeMedianDays: roundNullable(percentile(cycleDaysList, 50)),
     cycleTimeP85Days: roundNullable(percentile(cycleDaysList, 85)),
     throughputPerWeek,
+    cycleCount,
+    cycleVelocity,
+    cycleProgress,
     statusBreakdown,
     throughputByWeek,
     issues: rows,
@@ -580,6 +643,7 @@ export function formatMetricsTable(report: LocalMetricsReport): string {
     `Lead time: median ${formatNullableNumber(report.leadTimeMedianDays, "d")}, p85 ${formatNullableNumber(report.leadTimeP85Days, "d")}`,
     `Cycle time: median ${formatNullableNumber(report.cycleTimeMedianDays, "d")}, p85 ${formatNullableNumber(report.cycleTimeP85Days, "d")}`,
     `Throughput: ${report.throughputPerWeek} issues / week`,
+    `Cycle velocity: ${formatNullableNumber(report.cycleVelocity, " issues / cycle")} (${report.cycleCount} cycles)`,
     "",
     "Status breakdown:",
   ];
@@ -593,6 +657,14 @@ export function formatMetricsTable(report: LocalMetricsReport): string {
 
     for (const row of report.throughputByWeek) {
       lines.push(`  ${row.weekStart}  ${row.completed}`);
+    }
+  }
+
+  if (report.cycleProgress.length > 0) {
+    lines.push("", "Cycle progress:");
+
+    for (const row of report.cycleProgress) {
+      lines.push(`  ${row.cycleId}  ${row.completed}/${row.total}`);
     }
   }
 
@@ -625,6 +697,8 @@ export function formatMetricsCsv(report: LocalMetricsReport): string {
     ["cycle_time_median_days", report.cycleTimeMedianDays],
     ["cycle_time_p85_days", report.cycleTimeP85Days],
     ["throughput_per_week", report.throughputPerWeek],
+    ["cycle_count", report.cycleCount],
+    ["cycle_velocity", report.cycleVelocity],
   ];
 
   for (const row of report.statusBreakdown) {
@@ -633,6 +707,11 @@ export function formatMetricsCsv(report: LocalMetricsReport): string {
 
   for (const row of report.throughputByWeek) {
     rows.push([`throughput_week_${row.weekStart}`, row.completed]);
+  }
+
+  for (const row of report.cycleProgress) {
+    rows.push([`cycle_${row.cycleId}_completed`, row.completed]);
+    rows.push([`cycle_${row.cycleId}_total`, row.total]);
   }
 
   const lines = ["metric,value"];
@@ -667,6 +746,7 @@ export function formatMetricsMarkdown(report: LocalMetricsReport): string {
     `| Cycle time median | ${formatNullableNumber(report.cycleTimeMedianDays, " days")} |`,
     `| Cycle time p85 | ${formatNullableNumber(report.cycleTimeP85Days, " days")} |`,
     `| Throughput | ${report.throughputPerWeek} issues / week |`,
+    `| Cycle velocity | ${formatNullableNumber(report.cycleVelocity, " issues / cycle")} (${report.cycleCount} cycles) |`,
     "",
     "## Status Breakdown",
     "",
@@ -683,6 +763,20 @@ export function formatMetricsMarkdown(report: LocalMetricsReport): string {
 
     for (const row of report.throughputByWeek) {
       lines.push(`| ${row.weekStart} | ${row.completed} |`);
+    }
+  }
+
+  if (report.cycleProgress.length > 0) {
+    lines.push(
+      "",
+      "## Cycle Progress",
+      "",
+      "| Cycle | Completed | Total |",
+      "| --- | ---: | ---: |",
+    );
+
+    for (const row of report.cycleProgress) {
+      lines.push(`| ${row.cycleId} | ${row.completed} | ${row.total} |`);
     }
   }
 

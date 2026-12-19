@@ -20,6 +20,7 @@ function makeEvent(
     status?: string;
     identifier?: string;
     title?: string;
+    cycleId?: string | null;
   }>,
 ): TriEvent {
   return {
@@ -35,6 +36,24 @@ function makeEvent(
 }
 
 describe("mirror markdown frontmatter", () => {
+  it("round-trips issue frontmatter and body with cycleId", () => {
+    const issue: LocalIssue = {
+      id: "issue-2",
+      identifier: "TRI-2",
+      title: "Scheduled issue",
+      status: "done",
+      priority: "medium",
+      labels: [],
+      githubIssueNumber: null,
+      githubSyncEnabled: false,
+      revision: 1,
+      bodyMd: "Body",
+      cycleId: "cycle-1",
+    };
+
+    expect(parseIssueMarkdown(serializeIssueMarkdown(issue))).toEqual(issue);
+  });
+
   it("round-trips issue frontmatter and body", () => {
     const issue: LocalIssue = {
       id: "issue-1",
@@ -148,5 +167,57 @@ describe("local metrics", () => {
     expect(formatMetrics(report, "json")).toContain('"completedCount": 2');
     expect(formatMetrics(report, "csv")).toContain("completed_count,2");
     expect(formatMetrics(report, "md")).toContain("| Lead time median | 3 days |");
+  });
+
+  it("computes cycle velocity and progress per cycle", () => {
+    const cycleEvents: TriEvent[] = [
+      makeEvent(1, "issue-1", "created", "2024-01-01T00:00:00.000Z", {
+        status: "todo",
+        identifier: "TRI-1",
+        title: "Cycle issue one",
+        cycleId: "cycle-a",
+      }),
+      makeEvent(2, "issue-1", "updated", "2024-01-02T00:00:00.000Z", {
+        status: "done",
+        identifier: "TRI-1",
+        title: "Cycle issue one",
+        cycleId: "cycle-a",
+      }),
+      makeEvent(3, "issue-2", "created", "2024-01-01T00:00:00.000Z", {
+        status: "todo",
+        identifier: "TRI-2",
+        title: "Cycle issue two",
+        cycleId: "cycle-a",
+      }),
+      makeEvent(4, "issue-3", "created", "2024-01-01T00:00:00.000Z", {
+        status: "todo",
+        identifier: "TRI-3",
+        title: "Cycle issue three",
+        cycleId: "cycle-b",
+      }),
+      makeEvent(5, "issue-3", "updated", "2024-01-03T00:00:00.000Z", {
+        status: "done",
+        identifier: "TRI-3",
+        title: "Cycle issue three",
+        cycleId: "cycle-b",
+      }),
+    ];
+
+    const report = computeMetrics(cycleEvents, [], {
+      projectKey: "TRI",
+      now: "2024-01-15T00:00:00.000Z",
+    });
+
+    expect(report.cycleCount).toBe(2);
+    expect(report.cycleVelocity).toBe(1);
+    expect(report.cycleProgress).toEqual([
+      { cycleId: "cycle-a", completed: 1, total: 2 },
+      { cycleId: "cycle-b", completed: 1, total: 1 },
+    ]);
+    expect(formatMetrics(report, "table")).toContain("Cycle velocity: 1 issues / cycle (2 cycles)");
+    expect(formatMetrics(report, "csv")).toContain("cycle_velocity,1");
+    expect(formatMetrics(report, "md")).toContain(
+      "| Cycle velocity | 1 issues / cycle (2 cycles) |",
+    );
   });
 });

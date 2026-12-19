@@ -44,6 +44,7 @@ const IssueFrontmatterSchema = Schema.Struct({
   githubIssueNumber: Schema.NullOr(Schema.Number),
   githubSyncEnabled: Schema.Boolean,
   revision: Schema.Number,
+  cycleId: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 
 const DocumentFrontmatterSchema = Schema.Struct({
@@ -67,6 +68,7 @@ export interface LocalIssue {
   readonly githubSyncEnabled: boolean;
   readonly revision: number;
   readonly bodyMd: string;
+  readonly cycleId?: string | null;
 }
 
 export interface LocalDocument {
@@ -145,8 +147,21 @@ function composeMarkdown<Frontmatter>(frontmatter: Frontmatter, bodyMd: string):
   return `---\n${yamlText}\n---\n\n${normalizedBody}\n`;
 }
 
+interface IssueFrontmatterFields {
+  id: string;
+  identifier: string;
+  title: string;
+  status: IssueStatus;
+  priority: IssuePriority;
+  labels: string[];
+  githubIssueNumber: number | null;
+  githubSyncEnabled: boolean;
+  revision: number;
+  cycleId?: string | null;
+}
+
 export function serializeIssueMarkdown(issue: LocalIssue): string {
-  const frontmatter = {
+  const frontmatter: IssueFrontmatterFields = {
     id: issue.id,
     identifier: issue.identifier,
     title: issue.title,
@@ -158,6 +173,10 @@ export function serializeIssueMarkdown(issue: LocalIssue): string {
     revision: issue.revision,
   };
 
+  if (issue.cycleId !== undefined) {
+    frontmatter.cycleId = issue.cycleId;
+  }
+
   return composeMarkdown(frontmatter, issue.bodyMd);
 }
 
@@ -166,7 +185,7 @@ export function parseIssueMarkdown(text: string): LocalIssue {
   const parsed = parseYaml(sections.frontmatterText);
   const frontmatter = Schema.decodeUnknownSync(IssueFrontmatterSchema)(parsed);
 
-  return {
+  const issue: IssueFrontmatterFields & { bodyMd: string } = {
     id: frontmatter.id,
     identifier: frontmatter.identifier,
     title: frontmatter.title,
@@ -178,6 +197,12 @@ export function parseIssueMarkdown(text: string): LocalIssue {
     revision: frontmatter.revision,
     bodyMd: sections.body,
   };
+
+  if (frontmatter.cycleId !== undefined) {
+    issue.cycleId = frontmatter.cycleId;
+  }
+
+  return issue;
 }
 
 export function serializeDocumentMarkdown(document: LocalDocument): string {
@@ -370,6 +395,7 @@ function toLocalIssue(issue: Issue): LocalIssue {
     githubSyncEnabled: issue.githubSyncEnabled,
     revision: issue.revision,
     bodyMd: issue.bodyMd,
+    cycleId: issue.cycleId,
   };
 }
 

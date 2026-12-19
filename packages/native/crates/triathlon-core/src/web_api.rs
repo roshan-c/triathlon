@@ -8,10 +8,11 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, MessageEvent, RequestCredentials, RequestInit, Response, WebSocket};
 
 use crate::models::{
-    ApiTokenInfo, AuthMeResponse, CreateCommentInput, CreateDocumentInput, CreateIssueInput,
-    CreateProjectInput, CreateTokenInput, CreateTokenResponse, Document, GitHubAppInfoResponse,
-    GitHubSyncBackfillResponse, Issue, IssueComment, IssueDetailResponse, MergePrInput,
-    PrDetailResponse, PrInlineCommentInput, Project, SubmitPrReviewInput, SyncResponse,
+    ApiTokenInfo, AuthMeResponse, CreateCommentInput, CreateCycleInput, CreateDocumentInput,
+    CreateIssueInput, CreateIssueRelationInput, CreateProjectInput, CreateTokenInput,
+    CreateTokenResponse, Cycle, Document, GitHubAppInfoResponse, GitHubSyncBackfillResponse,
+    Issue, IssueComment, IssueDetailResponse, IssueRelation, MergePrInput, PrDetailResponse,
+    PrInlineCommentInput, Project, SearchHit, SubmitPrReviewInput, SyncResponse,
     UpdateDocumentInput, UpdateIssueInput,
 };
 
@@ -224,6 +225,73 @@ impl WebClient {
             .await?;
         Ok(())
     }
+
+    pub async fn mark_inbox_read(&self, id: &str) -> Result<(), String> {
+        let _ = self
+            .fetch_text("POST", &format!("/api/inbox/{id}/read"), None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_all_inbox_read(&self) -> Result<(), String> {
+        let _ = self.fetch_text("POST", "/api/inbox/read-all", None).await?;
+        Ok(())
+    }
+
+    pub async fn delete_inbox_item(&self, id: &str) -> Result<(), String> {
+        let _ = self
+            .fetch_text("DELETE", &format!("/api/inbox/{id}"), None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_cycle(&self, input: &CreateCycleInput) -> Result<Cycle, String> {
+        self.send_json("POST", "/api/cycles", input).await
+    }
+
+    pub async fn rollover_cycle(&self, id: &str) -> Result<Cycle, String> {
+        self.send_json(
+            "POST",
+            &format!("/api/cycles/{id}/rollover"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn create_issue_relation(
+        &self,
+        issue_id: &str,
+        target_issue_id: &str,
+        kind: &str,
+    ) -> Result<IssueRelation, String> {
+        let input = CreateIssueRelationInput {
+            target_issue_id: target_issue_id.to_owned(),
+            kind: kind.to_owned(),
+        };
+        self.send_json("POST", &format!("/api/issues/{issue_id}/relations"), &input)
+            .await
+    }
+
+    pub async fn delete_relation(&self, id: &str) -> Result<(), String> {
+        let _ = self
+            .fetch_text("DELETE", &format!("/api/relations/{id}"), None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn search_workspace(
+        &self,
+        query: &str,
+        project_id: Option<&str>,
+    ) -> Result<Vec<SearchHit>, String> {
+        let mut path = format!("/api/search?q={}", encode_query_param(query.trim()));
+        if let Some(pid) = project_id.filter(|p| !p.is_empty()) {
+            path.push_str("&projectId=");
+            path.push_str(&encode_query_param(pid));
+        }
+        let text = self.fetch_text("GET", &path, None).await?;
+        parse_search_hits(&text)
+    }
 }
 
 pub fn web_navigate(url: &str) {
@@ -301,4 +369,40 @@ pub fn connect_web_ws(
     });
     ws.set_onmessage(Some(msg_closure.as_ref().unchecked_ref()));
     msg_closure.forget();
+}
+
+
+fn encode_query_param(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn parse_search_hits(text: &str) -> Result<Vec<SearchHit>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let array = if let Some(arr) = value.as_array() {
+        arr.clone()
+    } else if let Some(arr) = value
+        .get("hits")
+        .or_else(|| value.get("results"))
+        .or_else(|| value.get("items"))
+        .and_then(|v| v.as_array())
+    {
+        arr.clone()
+    } else if value.is_object() {
+        vec![value]
+    } else {
+        Vec::new()
+    };
+    serde_json::from_value::<Vec<SearchHit>>(serde_json::Value::Array(array))
+        .map_err(|e| format!("Invalid search results: {e}"))
 }

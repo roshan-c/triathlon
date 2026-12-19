@@ -35,6 +35,10 @@ pub struct Issue {
     pub labels: Vec<String>,
     pub github_issue_number: Option<i64>,
     pub github_sync_enabled: bool,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub cycle_id: Option<String>,
     pub revision: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -167,9 +171,86 @@ pub struct SyncResponse {
     pub documents: Vec<Document>,
     pub document_links: Vec<DocumentLink>,
     pub pull_requests: Vec<PullRequest>,
+    #[serde(default)]
+    pub cycles: Vec<Cycle>,
+    #[serde(default)]
+    pub relations: Vec<IssueRelation>,
+    #[serde(default)]
+    pub inbox: Vec<InboxItem>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct Cycle {
+    pub id: String,
+    pub project_id: String,
+    pub number: i64,
+    pub name: String,
+    pub starts_at: String,
+    pub ends_at: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct CreateCycleInput {
+    pub project_id: String,
+    pub name: String,
+    pub starts_at: String,
+    pub ends_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct IssueRelation {
+    pub id: String,
+    pub source_issue_id: String,
+    pub target_issue_id: String,
+    pub kind: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct CreateIssueRelationInput {
+    pub target_issue_id: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct InboxItem {
+    pub id: String,
+    pub project_id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub read_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct SearchHit {
+    pub entity_type: String,
+    pub entity_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub snippet: String,
+    pub identifier: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateIssueInput {
     pub project_id: String,
@@ -177,20 +258,28 @@ pub struct CreateIssueInput {
     pub body_md: String,
     pub status: String,
     pub priority: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateIssueInput {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_md: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<i64>,
 }
 
@@ -266,7 +355,7 @@ pub struct CreateProjectInput {
     pub github_installation_id: Option<i64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateDocumentInput {
     pub project_id: String,
